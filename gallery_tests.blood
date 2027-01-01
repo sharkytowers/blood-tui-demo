@@ -9,6 +9,8 @@ priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
             step_game(mut s.game, v.now(), v.cols, v.rows)
         } else if s.mode is .SignalHunter {
             step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
+        } else if s.mode is .GraphicsLab {
+            step_lab(mut s.lab, v.now(), v.cols, v.rows)
         } else {
             s.focus_target = classify_focus(v.focused)
         }
@@ -1708,5 +1710,314 @@ test "signal hunter themes, mono, 80x24, 120x40, undersized freeze/restore, and 
     assert_clean_audit(app)
 
     let _ = send_key(mut app, mut s, 'f')
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+/// Hashes both glyphs (`next_a`) and packed fg/bg colors (`next_b`) across `(x, y, w, h)`
+/// and counts unique color pairs to verify multicolored rendering and real visual motion.
+priv fn inspect_canvas_region(app: tui.TestApp<Msg>, x: u16, y: u16, w: u16, h: u16) -> (u64, u64) {
+    let g = app.rt.grid
+    let hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    let seen = Vec.with_capacity<u64>(64u64)
+    for dy in 0..h.to_u64() {
+        let row = y.to_u64() + dy
+        if row >= g.rows { break }
+        let base = row * g.cols
+        for dx in 0..w.to_u64() {
+            let col = x.to_u64() + dx
+            if col >= g.cols { break }
+            let a = g.next_a.get(base + col)
+            let b = g.next_b.get(base + col)
+            hash = splitmix64(hash ^ a ^ b.wrapping_mul(0x9E37_79B9u64))
+            if seen.len() < 64u64 {
+                let found = false
+                for i in 0..seen.len() {
+                    if seen[i] == b { found = true; break }
+                }
+                if !found { seen.push(b) }
+            }
+        }
+    }
+    (hash, seen.len())
+}
+
+test "3d graphics lab entry, ribbon click, all 6 scenes, motion, and controls" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    s.effect = EffectKind.Starfield
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All three launcher badges fit cleanly at 80x24 even in Blood Red with bat emblem
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // '3' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, '3')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters 3D Graphics Lab directly on 1/6 MOUNTAINS
+    let .Some(l_rect) = app.rt.node_rect(id_launch_lab()) else { assert false; return }
+    let .Some(l_ix) = app.click(l_rect.x + 1u16, l_rect.y) else { assert false; return }
+    let .Some(l_msg) = app.rt.msg_at(l_ix) else { assert false; return }
+    let _ = apply_msg(mut s, l_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.GraphicsLab
+    assert s.lab.scene == LabScene.Mountains
+    assert app.contains("3D GRAPHICS LAB")
+    assert app.contains("1/6 MOUNTAINS")
+    let lab_footer = app.row(23u64)
+    assert std.text.contains(lab_footer, "1-6 scene")
+    assert std.text.contains(lab_footer, "←↑↓→ orbit")
+    assert std.text.contains(lab_footer, "+/- zoom")
+    assert std.text.contains(lab_footer, "p play/pause")
+    assert std.text.contains(lab_footer, "q quit")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify all 6 scenes render cleanly, switch via 1-6 and [/], and visibly animate over time
+    let scene_keys: [u32; 6] = ['1', '2', '3', '4', '5', '6']
+    let scene_labels: [str; 6] = [
+        "1/6 MOUNTAINS",
+        "2/6 CUBE",
+        "3/6 SPHERE",
+        "4/6 TORUS",
+        "5/6 WAVE SURFACE",
+        "6/6 GLOBE",
+    ]
+    for i in 0..6u64 {
+        let _ = send_key(mut app, mut s, scene_keys[i])
+        assert app.contains(scene_labels[i])
+        assert !app.contains("…")
+        assert_clean_audit(app)
+        let (h0, colors0) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+        if i == 0u64 {
+            // Procedural multicolored mountains: rich elevation, lighting, sky, and horizon palette
+            assert colors0 >= 32u64
+        } else if i == 5u64 {
+            // Illuminated globe: continents, ocean, ice, terminator, limb halo
+            assert colors0 >= 20u64
+        } else {
+            // Braille wireframes must paint visible sub-cell dots
+            let area = capture_grid_area(app, 0u16, 1u16, 80u16, 22u16)
+            assert std.text.len(area) > 0u64
+            assert colors0 >= 3u64
+        }
+        // Advance 360ms -> real animated motion changes rendered canvas
+        for _ in 0..4 {
+            app.tick(90_000_000u64)
+            step_lab(mut s.lab, app.now_ns, 80u16, 24u16)
+        }
+        render_frame(mut app, mut s)
+        let (h1, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+        assert h1 != h0
+    }
+
+    // Next/previous scene cycling wraps cleanly (6 -> 1 -> 6)
+    let _ = send_key(mut app, mut s, ']')
+    assert s.lab.scene == LabScene.Mountains
+    let _ = send_key(mut app, mut s, '[')
+    assert s.lab.scene == LabScene.Globe
+    let _ = send_key(mut app, mut s, '1')
+    assert s.lab.scene == LabScene.Mountains
+
+    // Orbiting left across the 0° -> 350° seam keeps the sun/moon continuously in frame
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    assert s.lab.yaw_deg == 350i64
+    let saw_sun_at_350 = false
+    for r in 2u64..11u64 {
+        let base = r * app.rt.grid.cols
+        for col in 50u64..66u64 {
+            match terminal.unpack_fg(app.rt.grid.next_b.get(base + col)) {
+                .Rgb { r: cr, g: cg, b: cb } => {
+                    if cr >= 245u8 && cg >= 210u8 && cb >= 140u8 { saw_sun_at_350 = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    assert saw_sun_at_350
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.lab.yaw_deg == 0i64
+
+    // Pause freezes scene time, yet camera yaw/pitch/zoom and scene switching remain active!
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.lab.paused
+    assert app.contains("PAUSED")
+    let paused_ms = s.lab.elapsed_ms
+    let (hp0, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == paused_ms
+    let (hp1, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert hp1 == hp0
+
+    // Orbit yaw/pitch and zoom while paused visibly update camera readouts & rendered projection
+    let yaw0 = s.lab.yaw_deg
+    let pitch0 = s.lab.pitch_deg
+    let zoom0 = s.lab.zoom_pct
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    let _ = send_key(mut app, mut s, '+')
+    assert s.lab.yaw_deg == (yaw0 + 10i64) % 360i64
+    assert s.lab.pitch_deg == pitch0 + 6i64
+    assert s.lab.zoom_pct == zoom0 + 12i64
+    assert s.lab.elapsed_ms == paused_ms
+    let (hp2, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert hp2 != hp0
+
+    // Scene switching works while paused too (preserves paused state)
+    let _ = send_key(mut app, mut s, '2')
+    assert s.lab.scene == LabScene.Cube && s.lab.paused
+
+    // Bounded zoom and pitch clamp cleanly through keyboard event routing
+    let ev_plus = terminal.Event.Key { code: '+', mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_minus = terminal.Event.Key { code: '-', mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    for _ in 0..20 { let _ = handle_event(mut s, ev_plus, s.focus_target, app.now_ns) }
+    assert s.lab.zoom_pct == LAB_ZOOM_MAX
+    for _ in 0..25 { let _ = handle_event(mut s, ev_minus, s.focus_target, app.now_ns) }
+    assert s.lab.zoom_pct == LAB_ZOOM_MIN
+    for _ in 0..30 { let _ = handle_event(mut s, ev_up, s.focus_target, app.now_ns) }
+    assert s.lab.pitch_deg == LAB_PITCH_MAX
+    for _ in 0..40 { let _ = handle_event(mut s, ev_down, s.focus_target, app.now_ns) }
+    assert s.lab.pitch_deg == LAB_PITCH_MIN
+    render_frame(mut app, mut s)
+    assert app.contains("0.5x")
+    assert_clean_audit(app)
+
+    // Reset ('r') restores default vantage for current scene, resets elapsed_ms, and unpauses
+    let _ = send_key(mut app, mut s, 'r')
+    let (dy, dp, dz) = lab_scene_defaults(.Cube)
+    assert !s.lab.paused
+    assert s.lab.elapsed_ms == 0u64
+    assert s.lab.yaw_deg == dy && s.lab.pitch_deg == dp && s.lab.zoom_pct == dz
+
+    // Esc returns cleanly to gallery, preserves gallery settings, and halts Lab clock
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.frame_style == FrameStyle.Double
+    assert s.tempo == Tempo.Fast
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("Returned from 3D Graphics Lab")
+    let frozen_ms = s.lab.elapsed_ms
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == frozen_ms
+    assert_clean_audit(app)
+
+    // Keyboard '3' launches 3D Graphics Lab too
+    let _ = send_key(mut app, mut s, '3')
+    assert s.mode == AppMode.GraphicsLab
+    assert_clean_audit(app)
+}
+
+test "3d graphics lab themes, mono fallback, 120x40 scaling, undersized freeze/restore, and quit" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, '3')
+
+    // All 8 themes cycle live via 't' with clean audits and distinct visual styling
+    let (h_crimson, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    let _ = send_key(mut app, mut s, '2') // fast Braille Cube across all 8 theme transitions
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let _ = send_key(mut app, mut s, '1')
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    let (h_blood, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert h_blood != h_crimson
+
+    // Monochrome 80x24 renders all 6 scenes with shaded/Braille content and clean audits
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    for i in 0..LAB_SCENE_COUNT {
+        lab_select_scene(mut s.lab, lab_scene_from_index(i))
+        render_frame(mut mono, mut s)
+        assert_clean_audit(mono)
+        let m_area = capture_grid_area(mono, 0u16, 1u16, 80u16, 22u16)
+        assert std.text.contains(m_area, "█") || std.text.contains(m_area, "▓") || std.text.contains(m_area, "░") || std.text.contains(m_area, "⣿") || std.text.contains(m_area, "⠄") || std.text.contains(m_area, "⠁") || std.text.contains(m_area, "⠂") || std.text.contains(m_area, "⡀") || std.text.contains(m_area, "⠈") || std.text.contains(m_area, "⠐") || std.text.contains(m_area, "⠠") || std.text.contains(m_area, "⢀")
+    }
+
+    // Large 120x40 scales the 3D visuals across the entire viewport (including outer columns/rows!)
+    lab_select_scene(mut s.lab, .Mountains)
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("3D GRAPHICS LAB")
+    assert app.contains("1/6 MOUNTAINS")
+    assert app.contains("Yaw ")
+    assert app.contains("Pitch ")
+    assert app.contains("Zoom ")
+    assert app.contains("1-6/[/]")
+    let (_, wide_colors) = inspect_canvas_region(app, 0u16, 1u16, 120u16, 38u16)
+    assert wide_colors >= 40u64
+    // Right-most region (cols 90..119) is actively rendered, not empty margin
+    let (_, right_colors) = inspect_canvas_region(app, 90u16, 10u16, 28u16, 24u16)
+    assert right_colors >= 12u64
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify 120x40 on Globe and Torus too
+    let _ = send_key(mut app, mut s, '4')
+    assert app.contains("4/6 TORUS") && !app.contains("…")
+    assert_clean_audit(app)
+    let _ = send_key(mut app, mut s, '6')
+    assert app.contains("6/6 GLOBE") && !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 36x12 replaces viewport with clean centered notice, freezes sim/camera, restores cleanly
+    let saved_scene = s.lab.scene
+    let saved_yaw = s.lab.yaw_deg
+    let saved_ms = s.lab.elapsed_ms
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 56x18+")
+    assert app.contains("Esc gallery · q quit")
+    assert !app.contains("6/6 GLOBE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.tick(1_000_000_000u64)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT) // ignored while undersized
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == saved_ms
+    assert s.lab.yaw_deg == saved_yaw
+    assert s.lab.scene == saved_scene
+
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.lab.scene == saved_scene
+    assert app.contains("6/6 GLOBE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Theme switched inside 3D Lab persists back to gallery, and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.palette == Palette.BloodRed
+    assert app.contains("BLOOD COVEN GALLERY")
+    let _ = send_key(mut app, mut s, '3')
     assert send_key(mut app, mut s, 'q') == tui.Action.Quit
 }

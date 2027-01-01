@@ -12,6 +12,9 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, `b`, or click, updating every card and overlay border live.
 - **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with absolute-direction WASD/Arrow steering (`W/↑` north, `A/←` west, `S/↓` south, `D/→` east), curved momentum flight with fading engine trails, smooth 32-heading shortest-arc nose rotation, edge wraparound, continuous straight forward auto-fire including through turns, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
 - **Signal Hunter radio telescope (`f` or ribbon badge):** Purely local, silent full-screen radio observatory console with a live scrolling spectrum waterfall (frequency scale, highlighted passband, drifting interference, vivid beacon carriers), continuous Braille sub-pixel oscilloscope over a faint graticule, aspect-correct circular rotating azimuth radar with fading sweep and pulsing linked returns, gradual message descrambling decoder, timestamped rolling intercept log, and 8 theme-specific observatories & handcrafted fictional transmissions (including Arctic research in `Aurora Ice`, neon city surveillance in `Neon Dusk`, and paranormal signals in `Blood Red`).
+- **3D Graphics Lab (`3` or ribbon badge):** Full-screen interactive 3D showcase built purely in Blood with perspective projection, depth handling, aspect correction, half-block pixel shading, and high-resolution Braille wireframes across 6 scenes: **Mountains** (animated multicolored procedural alpine heightfield with lit/shadowed facets, snowy ridges, glints, and atmospheric horizon), **Cube**, **Sphere**, **Torus**, **Wave Surface**, and **Globe** (spinning Earth with illuminated continents, twilight terminator, and night-side lights). Supports all 8 themes + Monochrome and scales to fill large terminals.
+
+See [ROADMAP.md](ROADMAP.md) for upcoming planned milestones.
 
 ## Requirements
 
@@ -46,6 +49,7 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 | `e` | Cycle / rotate Effects Lab spotlight |
 | `g` | Launch **Shard Run** full-screen flight (or click the ribbon badge) |
 | `f` | Launch **Signal Hunter** full-screen radio telescope (or click the ribbon badge) |
+| `3` | Launch **3D Graphics Lab** full-screen 3D showcase (or click the ribbon badge) |
 | `s` | Cycle animation tempo (`0.5x`, `1.0x`, `2.0x`) |
 | `r` | Reset primary progress meter to `0%` |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
@@ -83,6 +87,23 @@ Scan `140.00–148.00 MHz` to locate and decode all 5 fictional radio beacons pe
 | `p` | Play / pause waterfall, oscilloscope, radar sweep, and lock progress |
 | `t` | Cycle through all 8 themed observatories & transmissions live |
 | `r` | Start a fresh seeded hunt (`0/5`) |
+| `Esc` | Return to gallery (preserving gallery settings) |
+| `q` / `Ctrl+C` | Quit cleanly and restore terminal |
+
+### 3D Graphics Lab Controls & Scenes
+
+Explore 6 real-time 3D scenes (**1** Mountains, **2** Cube, **3** Sphere, **4** Torus, **5** Wave Surface, **6** Globe) with interactive camera yaw, pitch, and bounded zoom. Pausing (`p`) freezes scene animation while still letting you orbit, tilt, zoom, and switch scenes.
+
+| Key | Action |
+|---|---|
+| `1`–`6` | Jump directly to a scene (`Mountains`, `Cube`, `Sphere`, `Torus`, `Wave Surface`, `Globe`) |
+| `[` / `]` (or `N` / `n` / `Tab`) | Previous / next scene |
+| `←` / `→` (or `A` / `D`) | Orbit camera yaw (`0°–359°`) |
+| `↑` / `↓` (or `W` / `S`) | Tilt camera pitch (`-75°` to `+75°`) |
+| `+` / `-` (or `=` / `_`) | Zoom in / out (`0.5x–2.2x`) |
+| `p` | Play / pause scene animation (camera & scene switching remain active) |
+| `t` | Cycle through all 8 gallery themes live |
+| `r` | Reset current scene camera & animation |
 | `Esc` | Return to gallery (preserving gallery settings) |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
 
