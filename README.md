@@ -22,7 +22,7 @@ See [ROADMAP.md](ROADMAP.md) for upcoming planned milestones.
 
 ## Requirements
 
-- Local Blood `0.0.28` toolchain (`blood` on `PATH`)
+- Local [Blood](https://github.com/anomalyco/blood) `0.0.28` toolchain (`blood` on `PATH`)
 - Interactive terminal (`80×24` minimum; `120×40+` shows all 3 procedural effects simultaneously)
 
 ## Run
@@ -172,6 +172,6 @@ blood test
 blood build blood_tui_demo.main -o ./blood-tui-demo
 ```
 
-Headless tests in [gallery_tests.blood](gallery_tests.blood) drive the gallery via `tui.TestApp` at `80×24` (Truecolor & Monochrome), `104×30`, and `120×40`, asserting zero `lint_layout`, `audit_frame`, and `audit_focus` issues across all 8 themes, footer labels, dropdown navigation/cancel/confirm, border selection, spinners/progress, procedural effects (determinism, seeding, pause, motion, cycling, and resize), mouse clicks, and clean quit.
+The 24-test headless suite in [gallery_tests.blood](gallery_tests.blood) drives the application via `tui.TestApp` across `80×24` (Truecolor & Monochrome), `104×30`, `120×40`, and undersized resize notices, asserting zero `lint_layout`, `audit_frame`, and `audit_focus` issues and clean quit across every demo: **Widget Gallery & Effects Lab** (all 8 themes, footer labels, dropdown navigation/cancel/confirm, border selection, spinners/progress, procedural effects, mouse clicks, and resize), **Shard Run**, **Signal Hunter**, **3D Graphics Lab**, **Live System Monitor**, and **Terminal Paint Studio** (Unicode & 2×4 Braille drawing, shapes, flood fill, gesture undo/redo, and collision-safe ASCII export).
 
-![Written in Blood](written-in-blood.svg)
+[![Written in Blood](written-in-blood.svg)](https://github.com/anomalyco/blood)
