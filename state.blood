@@ -10,9 +10,10 @@ pub enum Palette {
     Amber,
     Cobalt,
     Ivory,
+    BloodRed,
 }
 
-pub const PALETTE_COUNT: u64 = 5u64
+pub const PALETTE_COUNT: u64 = 6u64
 
 pub fn palette_from_index(idx: u64) -> Palette {
     match idx % PALETTE_COUNT {
@@ -20,7 +21,8 @@ pub fn palette_from_index(idx: u64) -> Palette {
         1 => .Emerald,
         2 => .Amber,
         3 => .Cobalt,
-        _ => .Ivory,
+        4 => .Ivory,
+        _ => .BloodRed,
     }
 }
 
@@ -31,6 +33,7 @@ pub fn Palette.index(p: Palette) -> u64 {
         .Amber => 2u64,
         .Cobalt => 3u64,
         .Ivory => 4u64,
+        .BloodRed => 5u64,
     }
 }
 
@@ -41,6 +44,7 @@ pub fn Palette.name(p: Palette) -> str {
         .Amber => "Amber Signal",
         .Cobalt => "Cobalt Night",
         .Ivory => "Ivory Studio",
+        .BloodRed => "Blood Red",
     }
 }
 
@@ -51,6 +55,7 @@ pub fn Palette.short_name(p: Palette) -> str {
         .Amber => "Amber",
         .Cobalt => "Cobalt",
         .Ivory => "Ivory",
+        .BloodRed => "Blood Red",
     }
 }
 
@@ -61,11 +66,16 @@ pub fn Palette.glyph(p: Palette) -> str {
         .Amber => "▲",
         .Cobalt => "●",
         .Ivory => "◇",
+        .BloodRed => "▼",
     }
 }
 
 pub fn Palette.tone_tag(p: Palette) -> str {
-    if p is .Ivory { "Light" } else { "Dark" }
+    match p {
+        .Ivory => "Light",
+        .BloodRed => "Nocturne",
+        _ => "Dark",
+    }
 }
 
 pub fn Palette.summary(p: Palette) -> str {
@@ -75,6 +85,7 @@ pub fn Palette.summary(p: Palette) -> str {
         .Amber => "Dark · Amber accent · Telemetry",
         .Cobalt => "Dark · Cobalt accent · Deep night",
         .Ivory => "Light · Crisp paper · Studio ink",
+        .BloodRed => "Nocturne · Scarlet, ash & candle",
     }
 }
 
@@ -86,11 +97,87 @@ pub fn Palette.preview(p: Palette) -> str {
         .Amber => "Dark · Amber accent",
         .Cobalt => "Dark · Cobalt accent",
         .Ivory => "Light · Studio paper",
+        .BloodRed => "Oxblood, ash & candle",
+    }
+}
+
+priv fn resolve_blood_red_theme(depth: std.sys.ColorDepth) -> tui.Theme {
+    let base = tui.Theme.from(.Dark, depth)
+    match depth {
+        .Truecolor => {
+            let scarlet = ui.tokens.PackedColor.hex(0xF43B47u32)
+            let arterial = ui.tokens.PackedColor.hex(0xDC4C58u32)
+            let candle = ui.tokens.PackedColor.hex(0xF2C94Cu32)
+            tui.Theme {
+                sunken: ui.tokens.PackedColor.hex(0x0B090Bu32),
+                base: ui.tokens.PackedColor.hex(0x131012u32),
+                raised: ui.tokens.PackedColor.hex(0x1D1619u32),
+                overlay: ui.tokens.PackedColor.hex(0x221317u32),
+                selected: ui.tokens.PackedColor.hex(0x4A111Bu32),
+                text: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xD4CCD0u32) },
+                title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xF2E9EAu32), attributes: ui.tokens.ATTR_BOLD },
+                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x9B8E94u32) },
+                faint: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x62535Au32) },
+                accent: tui.InkPen { foreground: scarlet },
+                link: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xC7B8BFu32) },
+                ok: tui.InkPen { foreground: arterial },
+                warn: tui.InkPen { foreground: candle },
+                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
+                border: ui.tokens.PackedColor.hex(0x6E2A33u32),
+                border_focus: scarlet,
+                depth,
+                mode: .Dark,
+            }
+        },
+        .C256 => {
+            let scarlet = ui.tokens.PackedColor.palette(203u8)
+            tui.Theme {
+                sunken: ui.tokens.PackedColor.palette(232u8),
+                base: ui.tokens.PackedColor.palette(233u8),
+                raised: ui.tokens.PackedColor.palette(235u8),
+                overlay: ui.tokens.PackedColor.palette(234u8),
+                selected: ui.tokens.PackedColor.palette(52u8),
+                text: tui.InkPen { foreground: ui.tokens.PackedColor.palette(251u8) },
+                title: tui.InkPen { foreground: ui.tokens.PackedColor.palette(255u8), attributes: ui.tokens.ATTR_BOLD },
+                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.palette(245u8) },
+                faint: tui.InkPen { foreground: ui.tokens.PackedColor.palette(240u8) },
+                accent: tui.InkPen { foreground: scarlet },
+                link: tui.InkPen { foreground: ui.tokens.PackedColor.palette(250u8) },
+                ok: tui.InkPen { foreground: ui.tokens.PackedColor.palette(167u8) },
+                warn: tui.InkPen { foreground: ui.tokens.PackedColor.palette(221u8) },
+                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
+                border: ui.tokens.PackedColor.palette(95u8),
+                border_focus: scarlet,
+                depth,
+                mode: .Dark,
+            }
+        },
+        .C16 => {
+            let scarlet = ui.tokens.PackedColor.ansi(9u8)
+            tui.Theme {
+                text: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(7u8) },
+                title: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(15u8), attributes: ui.tokens.ATTR_BOLD },
+                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(8u8) },
+                faint: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(8u8), attributes: ui.tokens.ATTR_DIM },
+                accent: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
+                link: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(7u8) },
+                ok: tui.InkPen { foreground: scarlet },
+                warn: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(11u8) },
+                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
+                border: ui.tokens.PackedColor.ansi(8u8),
+                border_focus: scarlet,
+                ..base
+            }
+        },
+        .Mono => base,
     }
 }
 
 /// Resolves a semantic `tui.Theme` for `p` at `depth`, preserving contrast across color depths.
 pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
+    if p is .BloodRed {
+        return resolve_blood_red_theme(depth)
+    }
     let mode: ui.tokens.Theme = if p is .Ivory { .Light } else { .Dark }
     let base = tui.Theme.from(mode, depth)
     let accent = match p {
@@ -98,7 +185,7 @@ pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
         .Emerald => base.ok,
         .Amber => base.warn,
         .Cobalt => base.link,
-        .Ivory => base.accent,
+        .Ivory | .BloodRed => base.accent,
     }
     let border_focus = if accent.foreground.is_default() { base.border_focus } else { accent.foreground }
     tui.Theme { accent, border_focus, ..base }
@@ -107,7 +194,7 @@ pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
 /// Complementary pen paired with each palette for secondary gauges and badges.
 pub fn secondary_pen(p: Palette, th: tui.Theme) -> tui.InkPen {
     match p {
-        .Crimson => th.warn,
+        .Crimson | .BloodRed => th.warn,
         .Emerald | .Ivory => th.link,
         .Amber | .Cobalt => th.ok,
     }
@@ -329,6 +416,14 @@ pub fn progress_stage_label(permille: u16) -> str {
     else { "Declaring" }
 }
 
+pub fn vampire_stage_label(permille: u16) -> str {
+    if permille >= 1000u16 { "Sated" }
+    else if permille >= 750u16 { "Siphoning" }
+    else if permille >= 500u16 { "Draining" }
+    else if permille >= 250u16 { "Biting" }
+    else { "Stalking" }
+}
+
 priv const ORBIT_FRAMES: [str; 6] = ["◜", "◠", "◝", "◞", "◡", "◟"]
 priv const WAVE_FRAMES: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 
@@ -350,6 +445,21 @@ pub fn scanner_track(frame: u64, motif: str) -> str {
     for i in 0..width {
         if i == pos { out.push(motif) }
         else if (i + 1u64 == pos) || (pos + 1u64 == i) { out.push("═") }
+        else { out.push("─") }
+    }
+    out
+}
+
+/// Renders a 21-cell single-cell-safe pulsing heartbeat ECG track for the Blood Red theme.
+pub fn heartbeat_track(frame: u64) -> str {
+    let width = 21u64
+    let pos = frame % width
+    let out = std.text.with_capacity(64u64)
+    for i in 0..width {
+        if i == pos { out.push("▼") }
+        else if i + 1u64 == pos { out.push("╱") }
+        else if pos + 1u64 == i { out.push("╲") }
+        else if i + 2u64 == pos || pos + 2u64 == i { out.push("·") }
         else { out.push("─") }
     }
     out

@@ -52,6 +52,15 @@ priv fn spinner_cell(mut v: tui.View<Msg>, th: tui.Theme, glyph: str, glyph_pen:
     }
 }
 
+/// Single-cell-safe vampire bat emblem (`/\(••)/\`) with scarlet wings and candle-yellow eyes.
+priv fn draw_bat_emblem(mut v: tui.View<Msg>, th: tui.Theme, bg: ui.tokens.PackedColor) {
+    v.rich(background: bg) { v =>
+        v.span("/\\(", pen_style(th.accent, bg, true))
+        v.span("••", pen_style(th.warn, bg, true))
+        v.span(")/\\", pen_style(th.accent, bg, true))
+    }
+}
+
 priv fn focus_hint_line(target: FocusTarget, dropdown_open: bool) -> (str, str) {
     if dropdown_open || (target is .DropdownMenu) {
         ("Palette Menu", "↑/↓ move · Enter confirm · Esc cancel")
@@ -80,21 +89,27 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
     let focus_target = classify_focus(v.focused)
     let motif = s.palette.glyph()
     let run_tag = if s.paused { "PAUSED" } else { "LIVE" }
+    let is_vamp = s.palette is .BloodRed
 
     v.with_theme(th) { v =>
         v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
             // Row 0: Header status bar
+            let title = if is_vamp { "${motif} BLOOD COVEN GALLERY" } else { "${motif} BLOOD WIDGET GALLERY" }
             tui.kit.status_bar(
                 mut v,
                 "header",
-                "${motif} BLOOD WIDGET GALLERY",
+                title,
                 "${s.palette.short_name()} · ${s.frame_style.name()} · ${s.tempo.label()} · ${run_tag}",
             )
 
             // Row 1: Decorative stage ribbon with badges and live clock
             v.row_keyed("ribbon", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { v =>
                 v.badge("BLOOD 0.0.28", pen_style(th.accent, th.selected, true))
-                v.badge("${motif} ${s.palette.name()}", pen_style(sec, th.raised, true))
+                let pal_pen = if is_vamp { th.title } else { sec }
+                v.badge("${motif} ${s.palette.name()}", pen_style(pal_pen, th.raised, true))
+                if is_vamp {
+                    draw_bat_emblem(mut v, th, th.sunken)
+                }
                 v.badge(s.frame_style.swatch(), pen_style(th.quiet, th.sunken))
                 v.spacer(.Fill, .fixed(1))
                 v.text("tick ${pad2(frame % 100u64)}  ${format_clock(vms)}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
@@ -109,7 +124,7 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                 }
                 v.col_keyed("right", width: .Fill, height: .Fill, gap: 1, background: th.base) { v =>
                     draw_spinners_card(s, th, sec, border, frame, mut v)
-                    draw_meters_card(th, sec, border, p_main, p_sig, mut v)
+                    draw_meters_card(s, th, sec, border, p_main, p_sig, mut v)
                     draw_callout_card(s, th, sec, motif, mut v)
                 }
             }
@@ -234,6 +249,7 @@ priv fn draw_motion_card(s: State, th: tui.Theme, border: tui.Border, focus: Foc
 }
 
 priv fn draw_spinners_card(s: State, th: tui.Theme, sec: tui.InkPen, border: tui.Border, frame: u64, mut v: tui.View<Msg>) {
+    let is_vamp = s.palette is .BloodRed
     let state_pen = if s.paused { th.warn } else { th.ok }
     v.col_keyed(
         "spinners_card",
@@ -245,28 +261,41 @@ priv fn draw_spinners_card(s: State, th: tui.Theme, sec: tui.InkPen, border: tui
         padding: .x(1),
     ) { v =>
         v.row(width: .Fill, height: .fixed(1)) { v =>
-            v.text("ANIMATED SPINNERS", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            let title = if is_vamp { "NOCTURNAL SPINNERS" } else { "ANIMATED SPINNERS" }
+            v.text(title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
             v.spacer(.Fill, .fixed(1))
             v.badge(if s.paused { "PAUSED" } else { "LIVE" }, pen_style(state_pen, th.sunken, true))
         }
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
-            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Braille), th.accent, "Braille ", "${pad2(frame % 10u64)}/10")
-            spinner_cell(mut v, th, orbit_glyph(frame), sec, "Orbit  ", "0${frame % 6u64}/06")
+            let lbl1 = if is_vamp { "Bite    " } else { "Braille " }
+            let lbl2 = if is_vamp { "Moon   " } else { "Orbit  " }
+            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Braille), th.accent, lbl1, "${pad2(frame % 10u64)}/10")
+            spinner_cell(mut v, th, orbit_glyph(frame), sec, lbl2, "0${frame % 6u64}/06")
         }
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
-            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Ascii), sec, "ASCII   ", "0${frame % 4u64}/04")
-            spinner_cell(mut v, th, wave_glyph(frame), th.accent, "Wave   ", "${pad2(frame % 14u64)}/14")
+            let lbl3 = if is_vamp { "Fang    " } else { "ASCII   " }
+            let lbl4 = if is_vamp { "Drip   " } else { "Wave   " }
+            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Ascii), sec, lbl3, "0${frame % 4u64}/04")
+            spinner_cell(mut v, th, wave_glyph(frame), th.accent, lbl4, "${pad2(frame % 14u64)}/14")
         }
         v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-            v.text("Pulse", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
-            v.text(scanner_track(frame, s.palette.glyph()), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+            let track_lbl = if is_vamp { "Vein " } else { "Pulse" }
+            let track = if is_vamp { heartbeat_track(frame) } else { scanner_track(frame, s.palette.glyph()) }
+            v.text(track_lbl, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            v.text(track, foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
             v.spacer(.Fill, .fixed(1))
             v.text(s.tempo.label(), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
         }
     }
 }
 
-priv fn draw_meters_card(th: tui.Theme, sec: tui.InkPen, border: tui.Border, p_main: u16, p_sig: u16, mut v: tui.View<Msg>) {
+priv fn draw_meters_card(s: State, th: tui.Theme, sec: tui.InkPen, border: tui.Border, p_main: u16, p_sig: u16, mut v: tui.View<Msg>) {
+    let is_vamp = s.palette is .BloodRed
+    let main_title = if is_vamp { "VITALITY HARVEST" } else { "BUILD PIPELINE" }
+    let main_stage = if is_vamp { vampire_stage_label(p_main) } else { progress_stage_label(p_main) }
+    let sig_title = if is_vamp { "Blood Pressure" } else { "Signal Buffer" }
+    // Keep yellow sparse in Blood Red: use arterial crimson (`th.ok`) for the bar fill, candle-yellow for readout only.
+    let sig_bar_fg = if is_vamp { th.ok.foreground } else { sec.foreground }
     v.col_keyed(
         "meters_card",
         width: .Fill,
@@ -277,21 +306,22 @@ priv fn draw_meters_card(th: tui.Theme, sec: tui.InkPen, border: tui.Border, p_m
         padding: .x(1),
     ) { v =>
         v.row(width: .Fill, height: .fixed(1)) { v =>
-            v.text("BUILD PIPELINE", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            v.text(main_title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
             v.spacer(.Fill, .fixed(1))
-            v.text("${progress_stage_label(p_main)} ${pad3_pct(p_main)}", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+            v.text("${main_stage} ${pad3_pct(p_main)}", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
         }
         v.progress(permille: p_main, foreground: th.accent.foreground, track_color: th.faint.foreground, width: .Fill)
         v.row(width: .Fill, height: .fixed(1)) { v =>
-            v.text("Signal Buffer", foreground: th.text.foreground, attributes: th.text.attributes)
+            v.text(sig_title, foreground: th.text.foreground, attributes: th.text.attributes)
             v.spacer(.Fill, .fixed(1))
             v.text(pad3_pct(p_sig), foreground: sec.foreground, attributes: sec.attributes, bold: true)
         }
-        v.progress(permille: p_sig, foreground: sec.foreground, track_color: th.faint.foreground, width: .Fill)
+        v.progress(permille: p_sig, foreground: sig_bar_fg, track_color: th.faint.foreground, width: .Fill)
     }
 }
 
 priv fn draw_callout_card(s: State, th: tui.Theme, sec: tui.InkPen, motif: str, mut v: tui.View<Msg>) {
+    let is_vamp = s.palette is .BloodRed
     v.col_keyed(
         "callout_card",
         width: .Fill,
@@ -304,12 +334,28 @@ priv fn draw_callout_card(s: State, th: tui.Theme, sec: tui.InkPen, motif: str, 
     ) { v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
             v.badge("${motif} ${s.palette.short_name()}", pen_style(th.accent, th.selected, true))
-            v.badge(s.frame_style.name(), pen_style(sec, th.sunken))
-            v.badge(s.palette.tone_tag(), pen_style(th.text, th.sunken))
+            let frame_pen = if is_vamp { th.link } else { sec }
+            v.badge(s.frame_style.name(), pen_style(frame_pen, th.sunken))
+            if is_vamp {
+                draw_bat_emblem(mut v, th, th.raised)
+            } else {
+                v.badge(s.palette.tone_tag(), pen_style(th.text, th.sunken))
+            }
         }
         v.divider(foreground: th.border, border: .Single)
         v.text("Last: ${s.last_event}", foreground: th.text.foreground, attributes: th.text.attributes)
-        v.text("${motif}──◇──${motif}──◇──${motif}  pkg/tui retained UI", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        if is_vamp {
+            v.rich(background: th.raised) { v =>
+                v.span("▼", pen_bold(th.accent))
+                v.span("·", pen_bold(th.warn))
+                v.span("▽", pen_style(th.accent))
+                v.span("·", pen_bold(th.warn))
+                v.span("▼", pen_bold(th.accent))
+                v.span("  fangs out · stay nocturnal", pen_style(th.quiet))
+            }
+        } else {
+            v.text("${motif}──◇──${motif}──◇──${motif}  pkg/tui retained UI", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
     }
 }
 
@@ -319,7 +365,7 @@ priv fn draw_palette_overlay(s: State, th: tui.Theme, border: tui.Border, mut v:
     v.overlay(
         "palette_overlay",
         width: .fixed(36u16),
-        height: .fixed(12u16),
+        height: .fixed(13u16),
         offset_x: 2i16,
         offset_y: 5i16,
         anchor: .Absolute,

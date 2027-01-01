@@ -5,7 +5,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 ## What It Demonstrates
 
 - **Animated spinners:** `tui.kit.spinner_glyph` (Braille and ASCII) alongside custom Orbit, Wave, and animated pulse scanner widgets.
-- **Deliberate decorative details:** Semantic Dark/Light themes, layered surfaces (`sunken`, `base`, `raised`, `overlay`, `selected`), selectable card borders (`Rounded`, `Double`, `Thick`, `Single`), a `LeftThick` accent callout panel, badges, dividers, and rich text spans.
+- **Deliberate decorative details:** Six semantic themes (including Dark, Light, and a nocturnal **Blood Red** vampire theme with oxblood shadows, scarlet highlights, sparse candle-yellow accents, a bat emblem, and a pulsing heartbeat track), layered surfaces (`sunken`, `base`, `raised`, `overlay`, `selected`), selectable card borders (`Rounded`, `Double`, `Thick`, `Single`), a `LeftThick` accent callout panel, badges, dividers, and rich text spans.
 - **Live progress widgets:** Dual sub-cell `v.progress` meters (Build Pipeline with live stage label + harmonic Signal Buffer) that respond to Pause/Play, Tempo, and Reset.
 - **Keyboard dropdown (`Palette`):** Anchored focus-trapping `v.overlay` menu dropping directly below its trigger (within the left column so live widgets remain visible), supporting move (`↑`/`↓`, `j`/`k`, `Home`/`End`), live candidate preview, confirm (`Enter`/`Space`/click), and cancel (`Esc`/`Backspace`/backdrop click). While open, the bottom hints strip shows only active menu keys.
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, or click, visibly updating every card and popup border live.

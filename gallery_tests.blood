@@ -124,9 +124,14 @@ test "dropdown keyboard move and confirm updates palette visibly" {
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
 
-    // Open with shortcut 'd', move up (wraps to Ivory Studio), confirm with Enter
+    // Open with shortcut 'd', move up once -> wraps to 6th palette (Blood Red), up again -> Ivory Studio
     let _ = send_key(mut app, mut s, 'd')
     assert s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    assert s.dropdown_cursor == Palette.BloodRed.index()
+    assert app.contains("Preview: Oxblood, ash & candle")
+    assert !app.contains("…")
+
     let _ = send_key(mut app, mut s, terminal.KEY_UP)
     assert s.dropdown_cursor == Palette.Ivory.index()
     assert app.contains("Preview: Light · Studio paper")
@@ -138,6 +143,77 @@ test "dropdown keyboard move and confirm updates palette visibly" {
     assert app.contains("Ivory Studio")
     assert app.contains("Applied palette: Ivory Studio")
     assert app.contains("◇ BLOOD WIDGET GALLERY")
+    assert_clean_audit(app)
+}
+
+test "blood red theme renders vampire motif across depths and reverts cleanly without leakage" {
+    // Verify theme resolution across all four terminal color depths
+    let tc = resolve_theme(Palette.BloodRed, .Truecolor)
+    assert tc.accent.foreground == ui.tokens.PackedColor.hex(0xF43B47u32)
+    assert tc.warn.foreground == ui.tokens.PackedColor.hex(0xF2C94Cu32)
+    assert tc.selected == ui.tokens.PackedColor.hex(0x4A111Bu32)
+    let c256 = resolve_theme(Palette.BloodRed, .C256)
+    assert c256.selected == ui.tokens.PackedColor.palette(52u8)
+    assert c256.warn.foreground == ui.tokens.PackedColor.palette(221u8)
+    let c16 = resolve_theme(Palette.BloodRed, .C16)
+    assert c16.accent.foreground == ui.tokens.PackedColor.ansi(9u8)
+    let mono_th = resolve_theme(Palette.BloodRed, .Mono)
+    assert mono_th.depth == std.sys.ColorDepth.Mono
+
+    // Start on default Crimson Forge, wrap via Up to Blood Red (6th option), and confirm
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.palette == Palette.Crimson
+
+    let _ = send_key(mut app, mut s, 'd')
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    assert s.dropdown_cursor == Palette.BloodRed.index()
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+
+    assert !s.dropdown_open
+    assert s.palette == Palette.BloodRed
+    assert app.contains("▼ BLOOD COVEN GALLERY")
+    assert app.contains("NOCTURNAL SPINNERS")
+    assert app.contains("VITALITY HARVEST")
+    assert app.contains("Blood Pressure")
+    assert app.contains("Drip   00/14")
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("fangs out · stay nocturnal")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify heartbeat ECG track advances cleanly on ticks
+    app.tick(270_000_000u64)
+    render_frame(mut app, mut s)
+    assert app.contains("╱▼╲")
+    assert !app.contains("…")
+
+    // Verify Monochrome 80x24 and wider 104x30 renders pass audits in Blood Red
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert mono.contains("/\\(••)/\\")
+    assert_clean_audit(mono)
+
+    let wide = tui.TestApp.new<Msg>(104u16, 30u16)
+    render_frame(mut wide, mut s)
+    assert_clean_audit(wide)
+
+    // Switch back to Crimson Forge (Down wraps 5 -> 0) and confirm zero vampire styling leaks
+    let _ = send_key(mut app, mut s, 'd')
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    assert s.dropdown_cursor == Palette.Crimson.index()
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+
+    assert s.palette == Palette.Crimson
+    assert app.contains("◆ BLOOD WIDGET GALLERY")
+    assert app.contains("ANIMATED SPINNERS")
+    assert app.contains("BUILD PIPELINE")
+    assert !app.contains("BLOOD COVEN GALLERY")
+    assert !app.contains("NOCTURNAL SPINNERS")
+    assert !app.contains("VITALITY HARVEST")
+    assert !app.contains("/\\(••)/\\")
+    assert !app.contains("fangs out")
     assert_clean_audit(app)
 }
 
@@ -257,18 +333,19 @@ test "mouse click activates dropdown option and border selector" {
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
 
-    // Open dropdown and click option 2 (Amber Signal)
+    // Open dropdown and click option 5 (Blood Red) directly
     let _ = send_key(mut app, mut s, 'd')
     assert s.dropdown_open
-    let opt_id = id_dropdown_menu().child("opt_2")
+    let opt_id = id_dropdown_menu().child("opt_5")
     let .Some(rect) = app.rt.node_rect(opt_id) else { assert false; return }
     let .Some(ix) = app.click(rect.x + 1u16, rect.y) else { assert false; return }
     let .Some(msg) = app.rt.msg_at(ix) else { assert false; return }
     let _ = apply_msg(mut s, msg, app.now_ns)
     render_frame(mut app, mut s)
     assert !s.dropdown_open
-    assert s.palette == Palette.Amber
-    assert app.contains("Amber Signal")
+    assert s.palette == Palette.BloodRed
+    assert app.contains("Blood Red")
+    assert app.contains("/\\(••)/\\")
     assert_clean_audit(app)
 
     // Click option 2 (Thick) directly in the segmented border selector
