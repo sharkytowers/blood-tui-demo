@@ -3,6 +3,7 @@
 namespace blood_tui_demo
 
 /// Curated studio palettes selectable from the keyboard dropdown.
+/// `BloodRed` stays last so `d` + `Up` + `Enter` always jumps straight to it.
 @derive(Copy, std.Eq, std.Show)
 pub enum Palette {
     Crimson,
@@ -10,10 +11,12 @@ pub enum Palette {
     Amber,
     Cobalt,
     Ivory,
+    AuroraIce,
+    NeonDusk,
     BloodRed,
 }
 
-pub const PALETTE_COUNT: u64 = 6u64
+pub const PALETTE_COUNT: u64 = 8u64
 
 pub fn palette_from_index(idx: u64) -> Palette {
     match idx % PALETTE_COUNT {
@@ -22,6 +25,8 @@ pub fn palette_from_index(idx: u64) -> Palette {
         2 => .Amber,
         3 => .Cobalt,
         4 => .Ivory,
+        5 => .AuroraIce,
+        6 => .NeonDusk,
         _ => .BloodRed,
     }
 }
@@ -33,7 +38,9 @@ pub fn Palette.index(p: Palette) -> u64 {
         .Amber => 2u64,
         .Cobalt => 3u64,
         .Ivory => 4u64,
-        .BloodRed => 5u64,
+        .AuroraIce => 5u64,
+        .NeonDusk => 6u64,
+        .BloodRed => 7u64,
     }
 }
 
@@ -44,6 +51,8 @@ pub fn Palette.name(p: Palette) -> str {
         .Amber => "Amber Signal",
         .Cobalt => "Cobalt Night",
         .Ivory => "Ivory Studio",
+        .AuroraIce => "Aurora Ice",
+        .NeonDusk => "Neon Dusk",
         .BloodRed => "Blood Red",
     }
 }
@@ -55,6 +64,8 @@ pub fn Palette.short_name(p: Palette) -> str {
         .Amber => "Amber",
         .Cobalt => "Cobalt",
         .Ivory => "Ivory",
+        .AuroraIce => "Aurora",
+        .NeonDusk => "Neon Dusk",
         .BloodRed => "Blood Red",
     }
 }
@@ -66,6 +77,8 @@ pub fn Palette.glyph(p: Palette) -> str {
         .Amber => "▲",
         .Cobalt => "●",
         .Ivory => "◇",
+        .AuroraIce => "✦",
+        .NeonDusk => "◉",
         .BloodRed => "▼",
     }
 }
@@ -73,6 +86,8 @@ pub fn Palette.glyph(p: Palette) -> str {
 pub fn Palette.tone_tag(p: Palette) -> str {
     match p {
         .Ivory => "Light",
+        .AuroraIce => "Polar",
+        .NeonDusk => "Synth",
         .BloodRed => "Nocturne",
         _ => "Dark",
     }
@@ -85,6 +100,8 @@ pub fn Palette.summary(p: Palette) -> str {
         .Amber => "Dark · Amber accent · Telemetry",
         .Cobalt => "Dark · Cobalt accent · Deep night",
         .Ivory => "Light · Crisp paper · Studio ink",
+        .AuroraIce => "Polar · Deep teal, cyan & mint",
+        .NeonDusk => "Synth · Aubergine, orchid & peach",
         .BloodRed => "Nocturne · Scarlet, ash & candle",
     }
 }
@@ -97,86 +114,214 @@ pub fn Palette.preview(p: Palette) -> str {
         .Amber => "Dark · Amber accent",
         .Cobalt => "Dark · Cobalt accent",
         .Ivory => "Light · Studio paper",
+        .AuroraIce => "Polar teal & glacial",
+        .NeonDusk => "Orchid, pink & peach",
         .BloodRed => "Oxblood, ash & candle",
+    }
+}
+
+/// Compact specification for rich custom themes (`AuroraIce`, `NeonDusk`, `BloodRed`).
+@derive(Copy)
+priv struct CustomColors {
+    sunken: ui.tokens.PackedColor,
+    base: ui.tokens.PackedColor,
+    raised: ui.tokens.PackedColor,
+    overlay: ui.tokens.PackedColor,
+    selected: ui.tokens.PackedColor,
+    title: ui.tokens.PackedColor,
+    text: ui.tokens.PackedColor,
+    quiet: ui.tokens.PackedColor,
+    faint: ui.tokens.PackedColor,
+    accent: ui.tokens.PackedColor,
+    link: ui.tokens.PackedColor,
+    ok: ui.tokens.PackedColor,
+    warn: ui.tokens.PackedColor,
+    danger: ui.tokens.PackedColor,
+    border: ui.tokens.PackedColor,
+}
+
+priv fn build_custom_theme(c: CustomColors, depth: std.sys.ColorDepth) -> tui.Theme {
+    tui.Theme {
+        sunken: c.sunken,
+        base: c.base,
+        raised: c.raised,
+        overlay: c.overlay,
+        selected: c.selected,
+        text: tui.InkPen { foreground: c.text },
+        title: tui.InkPen { foreground: c.title, attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: c.quiet },
+        faint: tui.InkPen { foreground: c.faint },
+        accent: tui.InkPen { foreground: c.accent },
+        link: tui.InkPen { foreground: c.link },
+        ok: tui.InkPen { foreground: c.ok },
+        warn: tui.InkPen { foreground: c.warn },
+        danger: tui.InkPen { foreground: c.danger, attributes: ui.tokens.ATTR_BOLD },
+        border: c.border,
+        border_focus: c.accent,
+        depth,
+        mode: .Dark,
+    }
+}
+
+priv fn build_c16_theme(
+    base: tui.Theme,
+    accent: u8,
+    ok: u8,
+    warn: u8,
+    link: u8,
+    quiet: u8,
+    border: u8,
+) -> tui.Theme {
+    let acc = ui.tokens.PackedColor.ansi(accent)
+    tui.Theme {
+        text: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(7u8) },
+        title: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(15u8), attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(quiet) },
+        faint: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(8u8), attributes: ui.tokens.ATTR_DIM },
+        accent: tui.InkPen { foreground: acc, attributes: ui.tokens.ATTR_BOLD },
+        link: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(link) },
+        ok: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(ok) },
+        warn: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(warn) },
+        danger: tui.InkPen { foreground: acc, attributes: ui.tokens.ATTR_BOLD },
+        border: ui.tokens.PackedColor.ansi(border),
+        border_focus: acc,
+        ..base
+    }
+}
+
+priv fn resolve_aurora_theme(depth: std.sys.ColorDepth) -> tui.Theme {
+    let base = tui.Theme.from(.Dark, depth)
+    match depth {
+        .Truecolor => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.hex(0x061318u32),
+            base: ui.tokens.PackedColor.hex(0x0A1C24u32),
+            raised: ui.tokens.PackedColor.hex(0x112934u32),
+            overlay: ui.tokens.PackedColor.hex(0x143340u32),
+            selected: ui.tokens.PackedColor.hex(0x1B4A5Au32),
+            title: ui.tokens.PackedColor.hex(0xEFFBFFu32),
+            text: ui.tokens.PackedColor.hex(0xD5EEF2u32),
+            quiet: ui.tokens.PackedColor.hex(0x8CB5C0u32),
+            faint: ui.tokens.PackedColor.hex(0x4B7582u32),
+            accent: ui.tokens.PackedColor.hex(0x4CE8F4u32),
+            link: ui.tokens.PackedColor.hex(0x7DE2F5u32),
+            ok: ui.tokens.PackedColor.hex(0x6CF0C2u32),
+            warn: ui.tokens.PackedColor.hex(0xA6F2FFu32),
+            danger: ui.tokens.PackedColor.hex(0xFF7B93u32),
+            border: ui.tokens.PackedColor.hex(0x2E6576u32),
+        }, depth),
+        .C256 => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.palette(233u8),
+            base: ui.tokens.PackedColor.palette(234u8),
+            raised: ui.tokens.PackedColor.palette(23u8),
+            overlay: ui.tokens.PackedColor.palette(24u8),
+            selected: ui.tokens.PackedColor.palette(30u8),
+            title: ui.tokens.PackedColor.palette(231u8),
+            text: ui.tokens.PackedColor.palette(195u8),
+            quiet: ui.tokens.PackedColor.palette(110u8),
+            faint: ui.tokens.PackedColor.palette(66u8),
+            accent: ui.tokens.PackedColor.palette(51u8),
+            link: ui.tokens.PackedColor.palette(87u8),
+            ok: ui.tokens.PackedColor.palette(86u8),
+            warn: ui.tokens.PackedColor.palette(159u8),
+            danger: ui.tokens.PackedColor.palette(210u8),
+            border: ui.tokens.PackedColor.palette(31u8),
+        }, depth),
+        .C16 => build_c16_theme(base, 14u8, 10u8, 14u8, 14u8, 6u8, 6u8),
+        .Mono => base,
+    }
+}
+
+priv fn resolve_neon_dusk_theme(depth: std.sys.ColorDepth) -> tui.Theme {
+    let base = tui.Theme.from(.Dark, depth)
+    match depth {
+        .Truecolor => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.hex(0x140A1Cu32),
+            base: ui.tokens.PackedColor.hex(0x1E0F29u32),
+            raised: ui.tokens.PackedColor.hex(0x2A1638u32),
+            overlay: ui.tokens.PackedColor.hex(0x321944u32),
+            selected: ui.tokens.PackedColor.hex(0x551F5Eu32),
+            title: ui.tokens.PackedColor.hex(0xFFEAF5u32),
+            text: ui.tokens.PackedColor.hex(0xEBD6F2u32),
+            quiet: ui.tokens.PackedColor.hex(0xB38FC2u32),
+            faint: ui.tokens.PackedColor.hex(0x6E4D7Du32),
+            accent: ui.tokens.PackedColor.hex(0xFF4FA3u32),
+            link: ui.tokens.PackedColor.hex(0xD46BFFu32),
+            ok: ui.tokens.PackedColor.hex(0xE27CFFu32),
+            warn: ui.tokens.PackedColor.hex(0xFFAD87u32),
+            danger: ui.tokens.PackedColor.hex(0xFF5D7Au32),
+            border: ui.tokens.PackedColor.hex(0x773B85u32),
+        }, depth),
+        .C256 => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.palette(233u8),
+            base: ui.tokens.PackedColor.palette(234u8),
+            raised: ui.tokens.PackedColor.palette(53u8),
+            overlay: ui.tokens.PackedColor.palette(54u8),
+            selected: ui.tokens.PackedColor.palette(90u8),
+            title: ui.tokens.PackedColor.palette(231u8),
+            text: ui.tokens.PackedColor.palette(225u8),
+            quiet: ui.tokens.PackedColor.palette(182u8),
+            faint: ui.tokens.PackedColor.palette(96u8),
+            accent: ui.tokens.PackedColor.palette(205u8),
+            link: ui.tokens.PackedColor.palette(177u8),
+            ok: ui.tokens.PackedColor.palette(177u8),
+            warn: ui.tokens.PackedColor.palette(216u8),
+            danger: ui.tokens.PackedColor.palette(204u8),
+            border: ui.tokens.PackedColor.palette(97u8),
+        }, depth),
+        .C16 => build_c16_theme(base, 13u8, 13u8, 11u8, 13u8, 5u8, 5u8),
+        .Mono => base,
     }
 }
 
 priv fn resolve_blood_red_theme(depth: std.sys.ColorDepth) -> tui.Theme {
     let base = tui.Theme.from(.Dark, depth)
     match depth {
-        .Truecolor => {
-            let scarlet = ui.tokens.PackedColor.hex(0xF43B47u32)
-            let arterial = ui.tokens.PackedColor.hex(0xDC4C58u32)
-            let candle = ui.tokens.PackedColor.hex(0xF2C94Cu32)
-            tui.Theme {
-                sunken: ui.tokens.PackedColor.hex(0x0B090Bu32),
-                base: ui.tokens.PackedColor.hex(0x131012u32),
-                raised: ui.tokens.PackedColor.hex(0x1D1619u32),
-                overlay: ui.tokens.PackedColor.hex(0x221317u32),
-                selected: ui.tokens.PackedColor.hex(0x4A111Bu32),
-                text: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xD4CCD0u32) },
-                title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xF2E9EAu32), attributes: ui.tokens.ATTR_BOLD },
-                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x9B8E94u32) },
-                faint: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x62535Au32) },
-                accent: tui.InkPen { foreground: scarlet },
-                link: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xC7B8BFu32) },
-                ok: tui.InkPen { foreground: arterial },
-                warn: tui.InkPen { foreground: candle },
-                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
-                border: ui.tokens.PackedColor.hex(0x6E2A33u32),
-                border_focus: scarlet,
-                depth,
-                mode: .Dark,
-            }
-        },
-        .C256 => {
-            let scarlet = ui.tokens.PackedColor.palette(203u8)
-            tui.Theme {
-                sunken: ui.tokens.PackedColor.palette(232u8),
-                base: ui.tokens.PackedColor.palette(233u8),
-                raised: ui.tokens.PackedColor.palette(235u8),
-                overlay: ui.tokens.PackedColor.palette(234u8),
-                selected: ui.tokens.PackedColor.palette(52u8),
-                text: tui.InkPen { foreground: ui.tokens.PackedColor.palette(251u8) },
-                title: tui.InkPen { foreground: ui.tokens.PackedColor.palette(255u8), attributes: ui.tokens.ATTR_BOLD },
-                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.palette(245u8) },
-                faint: tui.InkPen { foreground: ui.tokens.PackedColor.palette(240u8) },
-                accent: tui.InkPen { foreground: scarlet },
-                link: tui.InkPen { foreground: ui.tokens.PackedColor.palette(250u8) },
-                ok: tui.InkPen { foreground: ui.tokens.PackedColor.palette(167u8) },
-                warn: tui.InkPen { foreground: ui.tokens.PackedColor.palette(221u8) },
-                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
-                border: ui.tokens.PackedColor.palette(95u8),
-                border_focus: scarlet,
-                depth,
-                mode: .Dark,
-            }
-        },
-        .C16 => {
-            let scarlet = ui.tokens.PackedColor.ansi(9u8)
-            tui.Theme {
-                text: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(7u8) },
-                title: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(15u8), attributes: ui.tokens.ATTR_BOLD },
-                quiet: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(8u8) },
-                faint: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(8u8), attributes: ui.tokens.ATTR_DIM },
-                accent: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
-                link: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(7u8) },
-                ok: tui.InkPen { foreground: scarlet },
-                warn: tui.InkPen { foreground: ui.tokens.PackedColor.ansi(11u8) },
-                danger: tui.InkPen { foreground: scarlet, attributes: ui.tokens.ATTR_BOLD },
-                border: ui.tokens.PackedColor.ansi(8u8),
-                border_focus: scarlet,
-                ..base
-            }
-        },
+        .Truecolor => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.hex(0x0B090Bu32),
+            base: ui.tokens.PackedColor.hex(0x131012u32),
+            raised: ui.tokens.PackedColor.hex(0x1D1619u32),
+            overlay: ui.tokens.PackedColor.hex(0x221317u32),
+            selected: ui.tokens.PackedColor.hex(0x4A111Bu32),
+            title: ui.tokens.PackedColor.hex(0xF2E9EAu32),
+            text: ui.tokens.PackedColor.hex(0xD4CCD0u32),
+            quiet: ui.tokens.PackedColor.hex(0x9B8E94u32),
+            faint: ui.tokens.PackedColor.hex(0x62535Au32),
+            accent: ui.tokens.PackedColor.hex(0xF43B47u32),
+            link: ui.tokens.PackedColor.hex(0xC7B8BFu32),
+            ok: ui.tokens.PackedColor.hex(0xDC4C58u32),
+            warn: ui.tokens.PackedColor.hex(0xF2C94Cu32),
+            danger: ui.tokens.PackedColor.hex(0xF43B47u32),
+            border: ui.tokens.PackedColor.hex(0x6E2A33u32),
+        }, depth),
+        .C256 => build_custom_theme(CustomColors {
+            sunken: ui.tokens.PackedColor.palette(232u8),
+            base: ui.tokens.PackedColor.palette(233u8),
+            raised: ui.tokens.PackedColor.palette(235u8),
+            overlay: ui.tokens.PackedColor.palette(234u8),
+            selected: ui.tokens.PackedColor.palette(52u8),
+            title: ui.tokens.PackedColor.palette(255u8),
+            text: ui.tokens.PackedColor.palette(251u8),
+            quiet: ui.tokens.PackedColor.palette(245u8),
+            faint: ui.tokens.PackedColor.palette(240u8),
+            accent: ui.tokens.PackedColor.palette(203u8),
+            link: ui.tokens.PackedColor.palette(250u8),
+            ok: ui.tokens.PackedColor.palette(167u8),
+            warn: ui.tokens.PackedColor.palette(221u8),
+            danger: ui.tokens.PackedColor.palette(203u8),
+            border: ui.tokens.PackedColor.palette(95u8),
+        }, depth),
+        .C16 => build_c16_theme(base, 9u8, 9u8, 11u8, 7u8, 8u8, 8u8),
         .Mono => base,
     }
 }
 
 /// Resolves a semantic `tui.Theme` for `p` at `depth`, preserving contrast across color depths.
 pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
-    if p is .BloodRed {
-        return resolve_blood_red_theme(depth)
+    match p {
+        .AuroraIce => return resolve_aurora_theme(depth),
+        .NeonDusk => return resolve_neon_dusk_theme(depth),
+        .BloodRed => return resolve_blood_red_theme(depth),
+        _ => (),
     }
     let mode: ui.tokens.Theme = if p is .Ivory { .Light } else { .Dark }
     let base = tui.Theme.from(mode, depth)
@@ -185,7 +330,7 @@ pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
         .Emerald => base.ok,
         .Amber => base.warn,
         .Cobalt => base.link,
-        .Ivory | .BloodRed => base.accent,
+        _ => base.accent,
     }
     let border_focus = if accent.foreground.is_default() { base.border_focus } else { accent.foreground }
     tui.Theme { accent, border_focus, ..base }
@@ -194,9 +339,9 @@ pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
 /// Complementary pen paired with each palette for secondary gauges and badges.
 pub fn secondary_pen(p: Palette, th: tui.Theme) -> tui.InkPen {
     match p {
-        .Crimson | .BloodRed => th.warn,
+        .Crimson | .NeonDusk | .BloodRed => th.warn,
         .Emerald | .Ivory => th.link,
-        .Amber | .Cobalt => th.ok,
+        .Amber | .Cobalt | .AuroraIce => th.ok,
     }
 }
 
@@ -305,6 +450,48 @@ pub fn Tempo.step(t: Tempo, forward: bool) -> Tempo {
     }
 }
 
+/// Seeded procedural effects rendered in the lower-right effects lab.
+@derive(Copy, std.Eq, std.Show)
+pub enum EffectKind {
+    GlyphRain,
+    Starfield,
+    EmberFireworks,
+}
+
+pub const EFFECT_COUNT: u64 = 3u64
+
+pub fn effect_from_index(idx: u64) -> EffectKind {
+    match idx % EFFECT_COUNT {
+        0 => .GlyphRain,
+        1 => .Starfield,
+        _ => .EmberFireworks,
+    }
+}
+
+pub fn EffectKind.index(e: EffectKind) -> u64 {
+    match e {
+        .GlyphRain => 0u64,
+        .Starfield => 1u64,
+        .EmberFireworks => 2u64,
+    }
+}
+
+pub fn EffectKind.label(e: EffectKind, blood_red: bool) -> str {
+    if blood_red {
+        match e {
+            .GlyphRain => "BLOOD RAIN",
+            .Starfield => "NIGHT SKY",
+            .EmberFireworks => "CRYPT EMBERS",
+        }
+    } else {
+        match e {
+            .GlyphRain => "GLYPH RAIN",
+            .Starfield => "STARFIELD",
+            .EmberFireworks => "EMBERS & BURSTS",
+        }
+    }
+}
+
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
 @derive(Copy, std.Eq, std.Show)
 pub enum FocusTarget {
@@ -320,6 +507,7 @@ pub enum FocusTarget {
 /// Canonical `tui.Id` paths matching the keyed tree emitted by `draw_gallery`.
 pub fn id_root() -> tui.Id { tui.Id.root().child("root") }
 pub fn id_left() -> tui.Id { id_root().child("stage").child("left") }
+pub fn id_right() -> tui.Id { id_root().child("stage").child("right") }
 pub fn id_palette_trigger() -> tui.Id { id_left().child("palette_card").child("palette_dd") }
 pub fn id_border_selector() -> tui.Id { id_left().child("border_card").child("border_sel") }
 pub fn id_border_opt(index: u64) -> tui.Id { id_border_selector().child("opt_${index}") }
@@ -328,6 +516,7 @@ pub fn id_play_btn() -> tui.Id { id_left().child("motion_card").child("motion_bt
 pub fn id_speed_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("speed_btn") }
 pub fn id_reset_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("reset_btn") }
 pub fn id_dropdown_menu() -> tui.Id { id_root().child("palette_overlay").child("dd_menu") }
+pub fn id_effects_card() -> tui.Id { id_right().child("effects_card") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -352,7 +541,11 @@ pub enum Msg {
     TogglePause,
     TempoStep { forward: bool },
     ResetMeter,
+    EffectNext,
 }
+
+/// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
+pub const DEFAULT_FX_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
 
 /// Complete gallery state. Animation phase is stored as accumulated virtual milliseconds up to
 /// `anchor_ns`, keeping `draw_gallery` pure and repeatable across settlement passes.
@@ -360,6 +553,8 @@ pub struct State {
     pub palette: Palette = .Crimson,
     pub frame_style: FrameStyle = .Rounded,
     pub tempo: Tempo = .Normal,
+    pub effect: EffectKind = .GlyphRain,
+    pub fx_seed: u64 = DEFAULT_FX_SEED,
     pub paused: bool = false,
     pub dropdown_open: bool = false,
     pub dropdown_cursor: u64 = 0u64,
@@ -367,13 +562,19 @@ pub struct State {
     pub accum_ms: u64 = 0u64,
     pub meter_origin_ms: u64 = 0u64,
     pub toast_kind: tui.kit.ToastKind = .Info,
-    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette Dropdown, ←/→ changes Border",
+    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette, e cycles FX, p play/pause",
     pub last_event: str = "Initialized Blood TUI Studio",
     pub focus_target: FocusTarget = .PaletteDropdown,
 }
 
 pub fn State.new(start_ns: u64) -> State {
     State { anchor_ns: start_ns }
+}
+
+pub fn State.new_seeded(start_ns: u64, raw_seed: u64) -> State {
+    let mixed = splitmix64(raw_seed ^ DEFAULT_FX_SEED)
+    let fx_seed = if mixed == 0u64 { DEFAULT_FX_SEED } else { mixed }
+    State { anchor_ns: start_ns, fx_seed }
 }
 
 /// Virtual elapsed animation milliseconds at `now_ns` (pure, zero side effects).
@@ -517,7 +718,7 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.dropdown_cursor = s.palette.index()
             s.toast_kind = .Warn
             s.toast_msg = "Palette dropdown cancelled · kept ${s.palette.name()}"
-            s.last_event = "Cancelled menu (kept ${s.palette.short_name()})"
+            s.last_event = "Cancelled · kept ${s.palette.short_name()}"
             .Redraw
         },
         .BorderSet { index } => commit_frame(mut s, index),
@@ -553,6 +754,14 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.toast_kind = .Info
             s.toast_msg = "Live progress meter reset to 0%"
             s.last_event = "Reset progress meter"
+            .Redraw
+        },
+        .EffectNext => {
+            s.effect = effect_from_index(s.effect.index() + 1u64)
+            let lbl = s.effect.label(s.palette is .BloodRed)
+            s.toast_kind = .Info
+            s.toast_msg = "Effects spotlight -> ${lbl} (${s.effect.index() + 1u64}/${EFFECT_COUNT})"
+            s.last_event = "FX -> ${lbl}"
             .Redraw
         },
     }
@@ -594,6 +803,7 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }
+    if is_key(ev, 'e') { return apply_msg(mut s, .EffectNext, now_ns) }
     if is_key(ev, 's') { return apply_msg(mut s, .TempoStep { forward: true }, now_ns) }
     if is_key(ev, 'r') { return apply_msg(mut s, .ResetMeter, now_ns) }
     .None

@@ -13,7 +13,8 @@ pub fn main() -> u8 {
         let inbox = std.sync.Channel.new<Msg>(16u64)
         defer std.sync.Channel.release(inbox)
 
-        let state = State.new(std.perf.now_ns())
+        let now = std.perf.now_ns()
+        let state = State.new_seeded(now, now)
 
         let status = tui.run(
             mut rt,

@@ -30,7 +30,41 @@ priv fn assert_clean_audit(app: tui.TestApp<Msg>) {
     assert focus_issues.len() == 0u64
 }
 
-test "initial 80x24 render passes layout, frame, and focus audits" {
+/// Captures only the rendered cell text within `(x, y, w, h)` directly from `app.rt.grid`
+/// so effect assertions exclude the clock, spinners, progress meters, and footer.
+priv fn capture_grid_area(app: tui.TestApp<Msg>, x: u16, y: u16, w: u16, h: u16) -> str {
+    let g = app.rt.grid
+    let out = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() + h.to_u64())
+    for dy in 0..h.to_u64() {
+        let row = y.to_u64() + dy
+        if row >= g.rows { break }
+        if dy > 0u64 { let _ = out.push_scalar('\n') }
+        let base = row * g.cols
+        for dx in 0..w.to_u64() {
+            let col = x.to_u64() + dx
+            if col >= g.cols { break }
+            let a = g.next_a.get(base + col)
+            if terminal.unpack_width(a) != 0u64 {
+                let gl = terminal.unpack_glyph(a)
+                if terminal.is_pooled_glyph(gl) {
+                    out.push_str(terminal.cell_text(g, col, row))
+                } else {
+                    let _ = out.push_scalar(gl)
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Captures only the animated effect canvas rows below `fx_header` inside `effects_card`.
+priv fn capture_effects_canvas(app: tui.TestApp<Msg>) -> str {
+    let .Some(rect) = app.rt.node_rect(id_effects_card()) else { return "" }
+    if rect.w <= 2u16 || rect.h <= 1u16 { return "" }
+    capture_grid_area(app, rect.x + 2u16, rect.y + 1u16, rect.w - 2u16, rect.h - 1u16)
+}
+
+test "initial 80x24 render passes audits and shows full footer labels with p play/pause" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
@@ -41,12 +75,42 @@ test "initial 80x24 render passes layout, frame, and focus audits" {
     assert app.contains("BORDER SELECTOR")
     assert app.contains("ANIMATED SPINNERS")
     assert app.contains("BUILD PIPELINE")
+    assert app.contains("FX: GLYPH RAIN")
     assert app.contains("Focus ▸ Palette Dropdown")
     assert app.contains("╭")
     assert !app.contains("…")
+
+    // Main footer uses full readable labels and keeps "p play/pause" and "q quit" in both states
+    let footer_live = app.row(23u64)
+    assert std.text.contains(footer_live, "Tab focus")
+    assert std.text.contains(footer_live, "Enter act")
+    assert std.text.contains(footer_live, "d menu")
+    assert std.text.contains(footer_live, "p play/pause")
+    assert std.text.contains(footer_live, "e fx")
+    assert std.text.contains(footer_live, "s speed")
+    assert std.text.contains(footer_live, "r reset")
+    assert std.text.contains(footer_live, "q quit")
+
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.paused
+    let footer_paused = app.row(23u64)
+    assert std.text.contains(footer_paused, "p play/pause")
+    assert std.text.contains(footer_paused, "q quit")
+    assert_clean_audit(app)
+
+    // Wide terminal includes full "←/→ select" label too
+    let wide = tui.TestApp.new<Msg>(120u16, 40u16)
+    render_frame(mut wide, mut s)
+    let wide_footer = wide.row(39u64)
+    assert std.text.contains(wide_footer, "←/→ select")
+    assert std.text.contains(wide_footer, "p play/pause")
+    assert std.text.contains(wide_footer, "s speed")
+    assert std.text.contains(wide_footer, "r reset")
+    assert std.text.contains(wide_footer, "q quit")
+    assert_clean_audit(wide)
 }
 
-test "monochrome 80x24 and wider 104x30 renders pass audits across all palettes" {
+test "monochrome 80x24, 104x30, and large 120x40 renders pass audits across all eight palettes" {
     for i in 0..PALETTE_COUNT {
         let s = State.new(0u64)
         s.palette = palette_from_index(i)
@@ -55,13 +119,19 @@ test "monochrome 80x24 and wider 104x30 renders pass audits across all palettes"
         assert_clean_audit(mono)
         assert mono.contains(s.palette.name())
 
-        let wide = tui.TestApp.new<Msg>(104u16, 30u16)
-        render_frame(mut wide, mut s)
-        assert_clean_audit(wide)
+        let med = tui.TestApp.new<Msg>(104u16, 30u16)
+        render_frame(mut med, mut s)
+        assert_clean_audit(med)
+        assert !med.contains("…")
+
+        let large = tui.TestApp.new<Msg>(120u16, 40u16)
+        render_frame(mut large, mut s)
+        assert_clean_audit(large)
+        assert !large.contains("…")
     }
 }
 
-test "dropdown keyboard open, move, cancel preserves committed palette" {
+test "dropdown keyboard open, move, cancel preserves committed palette across all eight options" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
@@ -72,34 +142,38 @@ test "dropdown keyboard open, move, cancel preserves committed palette" {
     assert s.dropdown_open
     assert s.focus_target == FocusTarget.DropdownMenu
     assert app.contains("SELECT STUDIO PALETTE")
+    assert app.contains("Aurora Ice")
+    assert app.contains("Neon Dusk")
+    assert app.contains("Blood Red")
     assert app.contains("Focus ▸ Palette Menu")
     assert !app.contains("…")
     assert_clean_audit(app)
 
-    // Overlay drops directly below the trigger within the left 38 columns, leaving live widgets visible
+    // Overlay drops directly below trigger within left 38 columns and above bottom chrome
     let .Some(trig) = app.rt.node_rect(id_palette_trigger()) else { assert false; return }
     let .Some(ov) = app.rt.node_rect(id_palette_overlay()) else { assert false; return }
     assert ov.y == trig.y + 1u16
     assert ov.x + ov.w <= 38u16
+    assert ov.y + ov.h <= 21u16
     assert app.contains("ANIMATED SPINNERS")
     assert app.contains("BUILD PIPELINE")
 
-    // Bottom key hints show only active menu keys while open (not inactive p/s/r shortcuts)
+    // Bottom key hints show only active menu keys while open
     let hints_row = app.row(23u64)
     assert std.text.contains(hints_row, "↑/↓ move")
     assert std.text.contains(hints_row, "Enter confirm")
     assert std.text.contains(hints_row, "Esc cancel")
     assert std.text.contains(hints_row, "q quit")
-    assert !std.text.contains(hints_row, "pause")
+    assert !std.text.contains(hints_row, "play/pause")
     assert !std.text.contains(hints_row, "speed")
     assert !std.text.contains(hints_row, "reset")
 
-    // Also stays within the left 38 columns on wider viewports
-    let wide = tui.TestApp.new<Msg>(104u16, 30u16)
-    render_frame(mut wide, mut s)
-    let .Some(w_ov) = wide.rt.node_rect(id_palette_overlay()) else { assert false; return }
-    assert w_ov.x + w_ov.w <= 38u16
-    assert_clean_audit(wide)
+    // Also stays within the left 38 columns on large viewports
+    let large = tui.TestApp.new<Msg>(120u16, 40u16)
+    render_frame(mut large, mut s)
+    let .Some(l_ov) = large.rt.node_rect(id_palette_overlay()) else { assert false; return }
+    assert l_ov.x + l_ov.w <= 38u16
+    assert_clean_audit(large)
 
     // Move down twice to Amber Signal; committed palette stays Crimson until confirmed
     let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
@@ -115,21 +189,30 @@ test "dropdown keyboard open, move, cancel preserves committed palette" {
     assert s.palette == Palette.Crimson
     assert s.focus_target == FocusTarget.PaletteDropdown
     assert app.contains("Palette dropdown cancelled")
-    assert std.text.contains(app.row(23u64), "p pause")
+    assert std.text.contains(app.row(23u64), "p play/pause")
     assert_clean_audit(app)
 }
 
-test "dropdown keyboard move and confirm updates palette visibly" {
+test "dropdown keyboard wrap navigates Blood Red, Neon Dusk, Aurora Ice, and Ivory Studio" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
 
-    // Open with shortcut 'd', move up once -> wraps to 6th palette (Blood Red), up again -> Ivory Studio
+    // Open with 'd', Up wraps 0 -> 7 (Blood Red) -> 6 (Neon Dusk) -> 5 (Aurora Ice) -> 4 (Ivory Studio)
     let _ = send_key(mut app, mut s, 'd')
     assert s.dropdown_open
     let _ = send_key(mut app, mut s, terminal.KEY_UP)
     assert s.dropdown_cursor == Palette.BloodRed.index()
     assert app.contains("Preview: Oxblood, ash & candle")
+
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    assert s.dropdown_cursor == Palette.NeonDusk.index()
+    assert app.contains("Preview: Orchid, pink & peach")
+    assert !app.contains("…")
+
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    assert s.dropdown_cursor == Palette.AuroraIce.index()
+    assert app.contains("Preview: Polar teal & glacial")
     assert !app.contains("…")
 
     let _ = send_key(mut app, mut s, terminal.KEY_UP)
@@ -146,8 +229,50 @@ test "dropdown keyboard move and confirm updates palette visibly" {
     assert_clean_audit(app)
 }
 
-test "blood red theme renders vampire motif across depths and reverts cleanly without leakage" {
-    // Verify theme resolution across all four terminal color depths
+test "aurora ice and neon dusk themes resolve across color depths and render cleanly" {
+    let au_tc = resolve_theme(Palette.AuroraIce, .Truecolor)
+    assert au_tc.base == ui.tokens.PackedColor.hex(0x0A1C24u32)
+    assert au_tc.accent.foreground == ui.tokens.PackedColor.hex(0x4CE8F4u32)
+    assert au_tc.ok.foreground == ui.tokens.PackedColor.hex(0x6CF0C2u32)
+    assert resolve_theme(Palette.AuroraIce, .C256).accent.foreground == ui.tokens.PackedColor.palette(51u8)
+    assert resolve_theme(Palette.AuroraIce, .C16).accent.foreground == ui.tokens.PackedColor.ansi(14u8)
+    assert resolve_theme(Palette.AuroraIce, .Mono).depth == std.sys.ColorDepth.Mono
+
+    let nd_tc = resolve_theme(Palette.NeonDusk, .Truecolor)
+    assert nd_tc.base == ui.tokens.PackedColor.hex(0x1E0F29u32)
+    assert nd_tc.accent.foreground == ui.tokens.PackedColor.hex(0xFF4FA3u32)
+    assert nd_tc.warn.foreground == ui.tokens.PackedColor.hex(0xFFAD87u32)
+    assert resolve_theme(Palette.NeonDusk, .C256).accent.foreground == ui.tokens.PackedColor.palette(205u8)
+    assert resolve_theme(Palette.NeonDusk, .C16).accent.foreground == ui.tokens.PackedColor.ansi(13u8)
+    assert resolve_theme(Palette.NeonDusk, .Mono).depth == std.sys.ColorDepth.Mono
+
+    // Select Aurora Ice then Neon Dusk through the dropdown
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    let _ = send_key(mut app, mut s, 'd')
+    let _ = send_key(mut app, mut s, terminal.KEY_UP) // Blood Red (7)
+    let _ = send_key(mut app, mut s, terminal.KEY_UP) // Neon Dusk (6)
+    let _ = send_key(mut app, mut s, terminal.KEY_UP) // Aurora Ice (5)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+    assert s.palette == Palette.AuroraIce
+    assert app.contains("✦ BLOOD WIDGET GALLERY")
+    assert app.contains("Aurora Ice")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    let _ = send_key(mut app, mut s, 'd')
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN) // Neon Dusk (6)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+    assert s.palette == Palette.NeonDusk
+    assert app.contains("◉ BLOOD WIDGET GALLERY")
+    assert app.contains("Neon Dusk")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+}
+
+test "blood red theme stays d Up Enter, renders vampire motif across depths, and reverts cleanly" {
     let tc = resolve_theme(Palette.BloodRed, .Truecolor)
     assert tc.accent.foreground == ui.tokens.PackedColor.hex(0xF43B47u32)
     assert tc.warn.foreground == ui.tokens.PackedColor.hex(0xF2C94Cu32)
@@ -155,17 +280,15 @@ test "blood red theme renders vampire motif across depths and reverts cleanly wi
     let c256 = resolve_theme(Palette.BloodRed, .C256)
     assert c256.selected == ui.tokens.PackedColor.palette(52u8)
     assert c256.warn.foreground == ui.tokens.PackedColor.palette(221u8)
-    let c16 = resolve_theme(Palette.BloodRed, .C16)
-    assert c16.accent.foreground == ui.tokens.PackedColor.ansi(9u8)
-    let mono_th = resolve_theme(Palette.BloodRed, .Mono)
-    assert mono_th.depth == std.sys.ColorDepth.Mono
+    assert resolve_theme(Palette.BloodRed, .C16).accent.foreground == ui.tokens.PackedColor.ansi(9u8)
+    assert resolve_theme(Palette.BloodRed, .Mono).depth == std.sys.ColorDepth.Mono
 
-    // Start on default Crimson Forge, wrap via Up to Blood Red (6th option), and confirm
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
     assert s.palette == Palette.Crimson
 
+    // d + Up + Enter jumps straight to Blood Red (index 7)
     let _ = send_key(mut app, mut s, 'd')
     let _ = send_key(mut app, mut s, terminal.KEY_UP)
     assert s.dropdown_cursor == Palette.BloodRed.index()
@@ -178,28 +301,44 @@ test "blood red theme renders vampire motif across depths and reverts cleanly wi
     assert app.contains("VITALITY HARVEST")
     assert app.contains("Blood Pressure")
     assert app.contains("Drip   00/14")
+    assert app.contains("FX: BLOOD RAIN")
     assert app.contains("/\\(••)/\\")
     assert app.contains("fangs out · stay nocturnal")
     assert !app.contains("…")
     assert_clean_audit(app)
 
-    // Verify heartbeat ECG track advances cleanly on ticks
+    // Cancelling dropdown while on Blood Red must fit in the left card without truncation at 80x24 and 120x40
+    let _ = send_key(mut app, mut s, 'd')
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+    assert s.palette == Palette.BloodRed
+    assert app.contains("Last: Cancelled · kept Blood Red")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
     app.tick(270_000_000u64)
     render_frame(mut app, mut s)
     assert app.contains("╱▼╲")
     assert !app.contains("…")
 
-    // Verify Monochrome 80x24 and wider 104x30 renders pass audits in Blood Red
+    // Monochrome 80x24 keeps bat motif and passes audits
     let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
     render_frame(mut mono, mut s)
     assert mono.contains("/\\(••)/\\")
     assert_clean_audit(mono)
 
-    let wide = tui.TestApp.new<Msg>(104u16, 30u16)
-    render_frame(mut wide, mut s)
-    assert_clean_audit(wide)
+    let large = tui.TestApp.new<Msg>(120u16, 40u16)
+    render_frame(mut large, mut s)
+    assert large.contains("NOCTURNAL EFFECTS · 3 LIVE")
+    assert large.contains("Last: Cancelled · kept Blood Red")
+    assert large.contains("BLOOD RAIN")
+    assert large.contains("NIGHT SKY")
+    assert large.contains("CRYPT EMBERS")
+    assert large.contains("fangs out · stay nocturnal")
+    assert !large.contains("…")
+    assert_clean_audit(large)
 
-    // Switch back to Crimson Forge (Down wraps 5 -> 0) and confirm zero vampire styling leaks
+    // Switch back to Crimson Forge (Down wraps 7 -> 0) and confirm zero vampire styling leaks
     let _ = send_key(mut app, mut s, 'd')
     let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
     assert s.dropdown_cursor == Palette.Crimson.index()
@@ -209,6 +348,7 @@ test "blood red theme renders vampire motif across depths and reverts cleanly wi
     assert app.contains("◆ BLOOD WIDGET GALLERY")
     assert app.contains("ANIMATED SPINNERS")
     assert app.contains("BUILD PIPELINE")
+    assert app.contains("FX: GLYPH RAIN")
     assert !app.contains("BLOOD COVEN GALLERY")
     assert !app.contains("NOCTURNAL SPINNERS")
     assert !app.contains("VITALITY HARVEST")
@@ -217,35 +357,30 @@ test "blood red theme renders vampire motif across depths and reverts cleanly wi
     assert_clean_audit(app)
 }
 
-test "distinct segmented border selector responds to Tab, arrows, and click" {
+test "distinct segmented border selector responds to Tab, arrows, and Enter" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
     assert s.frame_style == FrameStyle.Rounded
     assert app.contains("╭")
 
-    // Tab moves focus from Palette Dropdown -> Border Selector
     let _ = send_key(mut app, mut s, terminal.KEY_TAB)
     assert s.focus_target == FocusTarget.BorderSelector
     assert app.contains("Focus ▸ Border Selector")
 
-    // Right arrow picks Double borders and updates rendered frame glyphs
     let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
     assert s.frame_style == FrameStyle.Double
     assert app.contains("╔")
     assert app.contains("Active: Double")
     assert_clean_audit(app)
 
-    // Right arrow again picks Thick borders
     let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
     assert s.frame_style == FrameStyle.Thick
     assert app.contains("┏")
 
-    // Left arrow returns to Double
     let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
     assert s.frame_style == FrameStyle.Double
 
-    // Enter cycles to Thick, and Tab advances to Play button
     let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
     assert s.frame_style == FrameStyle.Thick
     let _ = send_key(mut app, mut s, terminal.KEY_TAB)
@@ -266,14 +401,13 @@ test "animated spinners and live progress meter advance, pause, scale with tempo
     assert app.contains("⠋ Braille 00/10")
     assert app.contains("▁ Wave   00/14")
 
-    // Advance 8 frames (720ms) into the descending half of the 14-frame wave bounce
+    // Descending half of 14-frame wave bounce
     app.tick(720_000_000u64)
     render_frame(mut app, mut s)
     assert s.spinner_frame(app.now_ns) == 8u64
     assert wave_glyph(8u64) == "▇"
     assert app.contains("▇ Wave   08/14")
 
-    // Frame 13 (1170ms = +450ms) is the final descending step before wrapping to 00/14 at frame 14
     app.tick(450_000_000u64)
     render_frame(mut app, mut s)
     assert s.spinner_frame(app.now_ns) == 13u64
@@ -286,7 +420,7 @@ test "animated spinners and live progress meter advance, pause, scale with tempo
     assert wave_glyph(14u64) == "▁"
     assert app.contains("▁ Wave   00/14")
 
-    // Advance to 2000ms total (+740ms) at 1.0x tempo: progress reaches 25% (250 permille)
+    // Reach 2000ms total (+740ms) at 1.0x tempo: progress hits 25%
     app.tick(740_000_000u64)
     render_frame(mut app, mut s)
     let f1 = s.spinner_frame(app.now_ns)
@@ -295,7 +429,7 @@ test "animated spinners and live progress meter advance, pause, scale with tempo
     assert p1 == 250u16
     assert app.contains("Layout  25%")
 
-    // Pause with 'p': ticking time must freeze both spinner frame and progress meter
+    // Pause freezes both spinners and progress
     let _ = send_key(mut app, mut s, 'p')
     assert s.paused
     assert app.contains("PAUSED")
@@ -304,7 +438,7 @@ test "animated spinners and live progress meter advance, pause, scale with tempo
     assert s.spinner_frame(app.now_ns) == f1
     assert s.primary_permille(app.now_ns) == p1
 
-    // Resume and switch to 2.0x tempo: 1000ms real time advances 2000ms virtual (+25% -> 50%)
+    // Resume at 2.0x tempo
     let _ = send_key(mut app, mut s, 'p')
     let _ = send_key(mut app, mut s, 's')
     assert s.tempo == Tempo.Fast
@@ -313,10 +447,97 @@ test "animated spinners and live progress meter advance, pause, scale with tempo
     assert s.primary_permille(app.now_ns) == 500u16
     assert app.contains("Rasterize  50%")
 
-    // Reset meter with 'r' returns primary progress to 0%
     let _ = send_key(mut app, mut s, 'r')
     assert s.primary_permille(app.now_ns) == 0u16
     assert app.contains("Declaring   0%")
+    assert_clean_audit(app)
+}
+
+test "effects lab cycles, animates its own canvas, pauses, varies by seed, and expands on resize" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Capture ONLY the effect canvas area below fx_header (excludes clock, spinners, and footer)
+    let fx_a = capture_effects_canvas(app)
+    assert fx_a.len() > 0u64
+    render_frame(mut app, mut s)
+    assert capture_effects_canvas(app) == fx_a
+    let .Some(small_rect) = app.rt.node_rect(id_effects_card()) else { assert false; return }
+    assert small_rect.h >= 7u16
+
+    // Different launch seeds produce distinct effect canvas output
+    let s_other = State.new_seeded(0u64, 0x1234_5678u64)
+    let app_other = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app_other, mut s_other)
+    assert capture_effects_canvas(app_other) != fx_a
+
+    // Glyph Rain canvas moves over time and freezes when paused
+    app.tick(450_000_000u64)
+    render_frame(mut app, mut s)
+    let fx_rain_moved = capture_effects_canvas(app)
+    assert fx_rain_moved != fx_a
+
+    let _ = send_key(mut app, mut s, 'p')
+    let fx_rain_paused = capture_effects_canvas(app)
+    app.tick(1_500_000_000u64)
+    render_frame(mut app, mut s)
+    assert capture_effects_canvas(app) == fx_rain_paused
+    let _ = send_key(mut app, mut s, 'p')
+
+    // Cycle to Starfield via 'e' and confirm Starfield's own canvas animates
+    assert s.effect == EffectKind.GlyphRain
+    assert app.contains("FX: GLYPH RAIN")
+    let _ = send_key(mut app, mut s, 'e')
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("FX: STARFIELD")
+    let sf_before = capture_effects_canvas(app)
+    assert sf_before != fx_rain_paused
+    app.tick(360_000_000u64)
+    render_frame(mut app, mut s)
+    assert capture_effects_canvas(app) != sf_before
+
+    // Cycle to Embers & Bursts via 'e' and confirm its own canvas animates
+    let _ = send_key(mut app, mut s, 'e')
+    assert s.effect == EffectKind.EmberFireworks
+    assert app.contains("FX: EMBERS & BURSTS")
+    let ef_before = capture_effects_canvas(app)
+    assert ef_before != sf_before
+    app.tick(360_000_000u64)
+    render_frame(mut app, mut s)
+    assert capture_effects_canvas(app) != ef_before
+    assert_clean_audit(app)
+
+    // Medium 104x30 shows 2-pane header reflecting LIVE and PAUSED
+    app.resize(104u16, 30u16)
+    render_frame(mut app, mut s)
+    assert app.contains("RANDOM EFFECTS · 2 LIVE")
+    let _ = send_key(mut app, mut s, 'p')
+    assert app.contains("RANDOM EFFECTS · 2 PAUSED")
+    let _ = send_key(mut app, mut s, 'p')
+    assert app.contains("RANDOM EFFECTS · 2 LIVE")
+    assert_clean_audit(app)
+
+    // Large 120x40 expands across both columns AND rows, showing 3 LIVE and 3 PAUSED on toggle
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    let .Some(large_rect) = app.rt.node_rect(id_effects_card()) else { assert false; return }
+    assert large_rect.w > small_rect.w
+    assert large_rect.h > small_rect.h
+    assert app.contains("RANDOM EFFECTS · 3 LIVE")
+    assert app.contains("GLYPH RAIN")
+    assert app.contains("STARFIELD")
+    assert app.contains("EMBERS & BURSTS")
+    assert !app.contains("…")
+    let _ = send_key(mut app, mut s, 'p')
+    assert app.contains("RANDOM EFFECTS · 3 PAUSED")
+    let _ = send_key(mut app, mut s, 'p')
+    assert app.contains("RANDOM EFFECTS · 3 LIVE")
+    assert_clean_audit(app)
+
+    // Resize back to 80x24 cleanly without issues
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
     assert_clean_audit(app)
 }
 
@@ -328,15 +549,15 @@ test "q triggers clean quit action" {
     assert act == tui.Action.Quit
 }
 
-test "mouse click activates dropdown option and border selector" {
+test "mouse click activates dropdown option, border selector, and effects cycle" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
 
-    // Open dropdown and click option 5 (Blood Red) directly
+    // Open dropdown and click option 7 (Blood Red) directly
     let _ = send_key(mut app, mut s, 'd')
     assert s.dropdown_open
-    let opt_id = id_dropdown_menu().child("opt_5")
+    let opt_id = id_dropdown_menu().child("opt_7")
     let .Some(rect) = app.rt.node_rect(opt_id) else { assert false; return }
     let .Some(ix) = app.click(rect.x + 1u16, rect.y) else { assert false; return }
     let .Some(msg) = app.rt.msg_at(ix) else { assert false; return }
@@ -357,5 +578,15 @@ test "mouse click activates dropdown option and border selector" {
     assert s.frame_style == FrameStyle.Thick
     assert app.contains("┏")
     assert app.contains("Active: Thick")
+    assert_clean_audit(app)
+
+    // Click effects header to cycle effect directly
+    let .Some(fx_rect) = app.rt.node_rect(id_effects_card().child("fx_header")) else { assert false; return }
+    let .Some(fx_ix) = app.click(fx_rect.x + 1u16, fx_rect.y) else { assert false; return }
+    let .Some(fx_msg) = app.rt.msg_at(fx_ix) else { assert false; return }
+    let _ = apply_msg(mut s, fx_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("FX: NIGHT SKY")
     assert_clean_audit(app)
 }

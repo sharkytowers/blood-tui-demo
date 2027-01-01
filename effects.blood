@@ -1,0 +1,265 @@
+/// Seeded procedural visual effects for the lower-right Effects Lab:
+/// 1. Glyph Rain (falling multi-speed streams with glowing heads and 4-step fading trails)
+/// 2. Starfield (radiating perspective parallax stars with depth brightness)
+/// 3. Rising Embers & Fireworks (drifting warm sparks + periodic seeded radial bursts)
+///
+/// Pure functions of `(seed, vms, cols, rows, palette)`: deterministic across redraws,
+/// varied across launches via `State.fx_seed`, synced to Play/Pause and Tempo, and emitted
+/// with run-length coalesced `v.rich` spans (1 layout node per row).
+namespace blood_tui_demo
+
+/// Pure SplitMix64 mixing function for deterministic seeded procedural randomness.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    let z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+/// Compact cell encoded in two bytes: `glyph` index (0 = space) and color `tier` (0..4).
+@derive(Copy)
+priv struct FxCell {
+    glyph: u8 = 0u8,
+    tier: u8 = 0u8,
+}
+
+// Single-cell-safe glyph table indexed by `FxCell.glyph` (`0` is space).
+priv const FX_GLYPHS: [str; 17] = [
+    " ", // 0 empty
+    "·", // 1 faint speck / distant star / dying ash
+    "∙", // 2 small spark / mid star
+    "•", // 3 warm ember / bright dot
+    "✦", // 4 bright star / firework core
+    "★", // 5 warp star / bright burst
+    "+", // 6 cross glint
+    "◦", // 7 fading ring spark
+    "┃", // 8 heavy rain head
+    "│", // 9 mid rain / rocket trail
+    "┆", // 10 fading rain
+    "┊", // 11 faint rain tail
+    "▼", // 12 blood rain head / fang drop
+    "▽", // 13 blood rain mid
+    "▲", // 14 launch rocket
+    "◈", // 15 tech glyph head
+    "◇", // 16 tech glyph mid
+]
+
+// 12-direction unit-circle table scaled by 100 for radial firework bursts.
+priv const RAY_DX: [i64; 12] = [100, 87, 50, 0, -50, -87, -100, -87, -50, 0, 50, 87]
+priv const RAY_DY: [i64; 12] = [0, 50, 87, 100, 87, 50, 0, -50, -87, -100, -87, -50]
+
+priv fn plot_brighter(mut buf: Vec<FxCell>, cols: u64, rows: u64, x: i64, y: i64, glyph: u8, tier: u8) {
+    if x < 0i64 || y < 0i64 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= cols || yu >= rows { return }
+    let idx = yu * cols + xu
+    if tier >= buf[idx].tier {
+        buf[idx] = FxCell { glyph, tier }
+    }
+}
+
+priv fn fill_glyph_rain(mut buf: Vec<FxCell>, cols: u64, rows: u64, seed: u64, vms: u64, blood_red: bool) {
+    let step_base = vms / 75u64
+    for x in 0..cols {
+        let cs = splitmix64(seed ^ (x.wrapping_mul(0x517C_C1B7_2722_0A95u64)))
+        // Leave occasional quiet lanes so columns read as distinct falling streams.
+        if (cs % 10u64) < 2u64 { continue }
+        let spd_div = 1u64 + ((cs >> 4u64) % 3u64)
+        let trail = 3u64 + ((cs >> 8u64) % 5u64)
+        let period = rows + trail + 2u64 + ((cs >> 12u64) % 6u64)
+        let phase = (cs >> 16u64) % period
+        let head = ((step_base / spd_div) + phase) % period
+        for y in 0..rows {
+            let dist = (head + period - y) % period
+            if dist < trail {
+                let flicker = splitmix64(cs ^ (y << 8u64) ^ (step_base / 4u64))
+                let (g, t): (u8, u8) = if dist == 0u64 {
+                    if blood_red { (12u8, 4u8) } else if (flicker & 1u64) == 0u64 { (15u8, 4u8) } else { (8u8, 4u8) }
+                } else if dist == 1u64 {
+                    if blood_red { (13u8, 3u8) } else if (flicker & 1u64) == 0u64 { (16u8, 3u8) } else { (9u8, 3u8) }
+                } else if dist * 2u64 < trail {
+                    (10u8, 2u8)
+                } else {
+                    (11u8, 1u8)
+                }
+                buf[y * cols + x] = FxCell { glyph: g, tier: t }
+            }
+        }
+    }
+}
+
+priv fn fill_starfield(mut buf: Vec<FxCell>, cols: u64, rows: u64, seed: u64, vms: u64, blood_red: bool) {
+    let area = cols * rows
+    let count = std.num.clamp<u64>(area / 7u64, 18u64, 88u64)
+    let cx = (cols / 2u64).to_i64()
+    let cy = (rows / 2u64).to_i64()
+    let half_w = std.num.max<i64>(1i64, cx)
+    let half_h = std.num.max<i64>(1i64, cy)
+    let tick = vms / 45u64
+    for k in 0..count {
+        let hs = splitmix64(seed ^ 0xA5A5_1234_5678_9ABCu64 ^ (k.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)))
+        let raw_dx = ((hs & 0xFFu64).to_i64() % 129i64) - 64i64
+        let raw_dy = (((hs >> 8u64) & 0xFFu64).to_i64() % 129i64) - 64i64
+        let dx = if raw_dx == 0i64 && raw_dy == 0i64 { 32i64 } else { raw_dx }
+        let dy = raw_dy
+        let spd = 1u64 + ((hs >> 16u64) % 3u64)
+        let p0 = (hs >> 20u64) % 100u64
+        let z = (tick * spd + p0) % 100u64
+        // Quadratic radial projection gives natural warp acceleration from center to edge.
+        let r = ((z * z) / 100u64).to_i64()
+        let sx = cx + (dx * r * half_w) / 6400i64
+        let sy = cy + (dy * r * half_h) / 6400i64
+        let (g, t): (u8, u8) = if z < 28u64 {
+            (1u8, 1u8)
+        } else if z < 58u64 {
+            (if (k & 1u64) == 0u64 { 2u8 } else { 6u8 }, 2u8)
+        } else if z < 84u64 {
+            (4u8, 3u8)
+        } else {
+            (if blood_red { 12u8 } else { 5u8 }, 4u8)
+        }
+        plot_brighter(mut buf, cols, rows, sx, sy, g, t)
+    }
+}
+
+priv fn fill_embers_fireworks(mut buf: Vec<FxCell>, cols: u64, rows: u64, seed: u64, vms: u64, blood_red: bool) {
+    // 1. Rising warm embers drifting upward with gentle horizontal sway.
+    let embers = std.num.clamp<u64>(cols / 2u64, 12u64, 34u64)
+    let rise_step = vms / 110u64
+    for e in 0..embers {
+        let es = splitmix64(seed ^ 0xE3B3_7777_1111_2222u64 ^ (e.wrapping_mul(0xBF58_476D_1CE4_E5B9u64)))
+        let base_x = (es % cols).to_i64()
+        let spd = 1u64 + ((es >> 8u64) % 2u64)
+        let span = rows + 2u64 + ((es >> 12u64) % 4u64)
+        let age = (rise_step * spd + ((es >> 16u64) % span)) % span
+        if age < rows {
+            let y = (rows - 1u64 - age).to_i64()
+            let sway_phase = (age + ((es >> 20u64) % 4u64)) % 4u64
+            let sway: i64 = match sway_phase {
+                0 => 0i64,
+                1 => 1i64,
+                2 => 0i64,
+                _ => -1i64,
+            }
+            let x = base_x + sway
+            let (g, t): (u8, u8) = if age * 3u64 < rows {
+                (3u8, 3u8)
+            } else if age * 3u64 < rows * 2u64 {
+                (2u8, 2u8)
+            } else {
+                (1u8, 1u8)
+            }
+            plot_brighter(mut buf, cols, rows, x, y, g, t)
+        }
+    }
+
+    // 2. Staggered seeded firework bursts (rocket climb -> radial bloom -> fading sparks).
+    let bursts = if cols >= 56u64 { 3u64 } else if cols >= 30u64 { 2u64 } else { 1u64 }
+    let cycle_ms = 2400u64
+    for b in 0..bursts {
+        let off = (b * cycle_ms) / bursts
+        let total = vms + off
+        let cid = total / cycle_ms
+        let t_ms = total % cycle_ms
+        let bs = splitmix64(seed ^ (cid.wrapping_mul(0x94D0_49BB_1331_11EBu64)) ^ (b * 0x1357_9BDFu64))
+        let margin_x = if cols > 10u64 { 4u64 } else { 1u64 }
+        let span_x = if cols > margin_x * 2u64 { cols - margin_x * 2u64 } else { 1u64 }
+        let bx = (margin_x + (bs % span_x)).to_i64()
+        let top_band = std.num.max<u64>(1u64, (rows * 2u64) / 3u64)
+        let by = (1u64 + ((bs >> 8u64) % top_band)).to_i64()
+        let by_clamped = std.num.min<i64>(by, (rows - 1u64).to_i64())
+
+        if t_ms < 600u64 {
+            // Rocket launch from bottom toward burst apex.
+            let start_y = (rows - 1u64).to_i64()
+            let cur_y = start_y - (((start_y - by_clamped) * t_ms.to_i64()) / 600i64)
+            plot_brighter(mut buf, cols, rows, bx, cur_y, 14u8, 4u8)
+            plot_brighter(mut buf, cols, rows, bx, cur_y + 1i64, 9u8, 2u8)
+            plot_brighter(mut buf, cols, rows, bx, cur_y + 2i64, 1u8, 1u8)
+        } else if t_ms < 2050u64 {
+            let bt = (t_ms - 600u64).to_i64()
+            let max_rx = std.num.min<i64>((cols / 3u64).to_i64(), 9i64)
+            let max_ry = std.num.min<i64>((rows / 2u64).to_i64(), 5i64)
+            let rx = std.num.max<i64>(2i64, (max_rx * bt) / 1450i64)
+            let ry = std.num.max<i64>(1i64, (max_ry * bt) / 1450i64)
+            let droop = (bt * bt) / 1_400_000i64
+            if bt < 350i64 {
+                plot_brighter(mut buf, cols, rows, bx, by_clamped, 4u8, 4u8)
+            }
+            for dir in 0..12u64 {
+                let px = bx + (RAY_DX[dir] * rx) / 100i64
+                let py = by_clamped + (RAY_DY[dir] * ry) / 100i64 + droop
+                let (g, tier): (u8, u8) = if bt < 450i64 {
+                    (if (dir & 1u64) == 0u64 { 4u8 } else { 6u8 }, 4u8)
+                } else if bt < 1000i64 {
+                    let alt: u8 = if (dir & 1u64) == 0u64 { 3u8 } else { 2u8 }
+                    (if blood_red && (dir & 1u64) == 0u64 { 12u8 } else { 3u8 }, alt)
+                } else {
+                    (if (dir & 1u64) == 0u64 { 7u8 } else { 1u8 }, 1u8)
+                }
+                plot_brighter(mut buf, cols, rows, px, py, g, tier)
+            }
+        }
+    }
+}
+
+priv fn fx_tier_style(tier: u8, th: tui.Theme, sec: tui.InkPen, bg: ui.tokens.PackedColor, blood_red: bool) -> tui.Style {
+    match tier {
+        4u8 => {
+            // Blazing head / burst core: candle-yellow spark in Blood Red, crisp title ink elsewhere.
+            let pen = if blood_red { th.warn } else { th.title }
+            tui.Style { foreground: pen.foreground, background: bg, attributes: pen.attributes, bold: true }
+        },
+        3u8 => tui.Style { foreground: th.accent.foreground, background: bg, attributes: th.accent.attributes, bold: true },
+        2u8 => {
+            // Mid trail / secondary spark: arterial crimson in Blood Red (keeps yellow sparse!), secondary pen elsewhere.
+            let pen = if blood_red { th.ok } else { sec }
+            tui.Style { foreground: pen.foreground, background: bg, attributes: pen.attributes }
+        },
+        1u8 => tui.Style { foreground: th.faint.foreground, background: bg, attributes: th.faint.attributes, dim: true },
+        _ => tui.Style { foreground: th.quiet.foreground, background: bg },
+    }
+}
+
+/// Renders one procedural effect viewport of `cols x rows` cells into `v` as `rows` `v.rich`
+/// nodes with run-length coalesced spans.
+pub fn draw_effect_canvas(
+    mut v: tui.View<Msg>,
+    kind: EffectKind,
+    cols: u16,
+    rows: u16,
+    seed: u64,
+    vms: u64,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    blood_red: bool,
+) {
+    let cu = std.num.max<u64>(1u64, cols.to_u64())
+    let ru = std.num.max<u64>(1u64, rows.to_u64())
+    let buf = Vec.filled<FxCell>(cu * ru, FxCell {})
+    match kind {
+        .GlyphRain => fill_glyph_rain(mut buf, cu, ru, seed, vms, blood_red),
+        .Starfield => fill_starfield(mut buf, cu, ru, seed, vms, blood_red),
+        .EmberFireworks => fill_embers_fireworks(mut buf, cu, ru, seed, vms, blood_red),
+    }
+
+    let bg = th.sunken
+    let run_txt = std.text.with_capacity(cu * 3u64)
+    for y in 0..ru {
+        let row_base = y * cu
+        v.rich(width: .Fill, height: .fixed(1u16), background: bg) { v =>
+            let x = 0u64
+            while x < cu {
+                let tier = buf[row_base + x].tier
+                run_txt.clear()
+                while x < cu && buf[row_base + x].tier == tier {
+                    let gi = buf[row_base + x].glyph.to_u64()
+                    run_txt.push(FX_GLYPHS[gi])
+                    x += 1u64
+                }
+                v.span(run_txt, fx_tier_style(tier, th, sec, bg, blood_red))
+            }
+        }
+    }
+}
