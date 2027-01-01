@@ -10,7 +10,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Procedural Effects Lab (lower-right):** Three seeded, coherent animated effects — **Glyph Rain** (falling trails), **Starfield** (radiating parallax stars), and **Embers & Bursts** (rising sparks + periodic radial fireworks) — synced to Play/Pause and Tempo, varied per launch, and stable across redraws. Cycles via `e` at `80×24`, shows 2 simultaneous panes at medium widths, and displays all 3 live panes together on large terminals (`120×40+`).
 - **Keyboard dropdown (`Palette`):** Anchored focus-trapping `v.overlay` dropping below its trigger within the left 38 columns (`↑`/`↓`, `Enter`, `Esc`, hover/click; `d` + `↑` + `Enter` jumps straight to `Blood Red`). Bottom hints show only active menu keys while open.
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, `b`, or click, updating every card and overlay border live.
-- **Shard Run mini-game (`g` or ribbon badge):** Original full-screen side-scrolling asteroid mining flight with automatic aim-assisted plasma fire, WASD/Arrow steering, textured asteroids and crystal reef spires, forgiving 4-shield cooldowns, shaded ringed planet backdrop (or Blood Moon + bat-winged ship in `Blood Red`), and live mid-flight theme switching across all 8 palettes.
+- **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with 32-step rotation, thrust/drift/brake, edge wraparound, continuous straight auto-fire along your heading, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
 
 ## Requirements
 
@@ -50,16 +50,21 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 
 ### Shard Run Objective, Scoring & Controls
 
-Reach `100%` Reef Clearance (`Reef` in the HUD) to clear the meteor reef while keeping at least one of your 4 shields intact (each hit absorbs one shield and grants a `1.8s` invulnerability shimmer). Your mining ship auto-fires rapid plasma bolts with a gentle aim cone (`±2.25` rows); steering to line up targets directly ahead triggers center-line streak bonuses (shown as gold `★+<total>` popups with the bonus included) and clears the reef faster.
+Reach `100%` Arena Clearance (`Reef` in the HUD) while keeping at least one of your 4 shields intact (each hit absorbs one shield and grants a `1.8s` invulnerability shimmer). You start near center in a wraparound 360° arena; your craft continuously auto-fires plasma bolts straight along its current 32-step heading (even while turning). Every asteroid, debris cluster, and alien ship first telegraphs with a pulsing warning portal at its arrival point for ~1s (harmless while warning) before materializing and converging from varied directions.
+
+A visible **Nuke** charge meter starts empty and fills to `NUKE READY` at exactly 10 seconds of active play (freezing on pause, undersize, or end). Pressing `Space` when ready triggers a themed expanding shockwave that destroys all live obstacles (including multi-hit rocks and alien ships), cancels all pending arrival portals, resets the meter to empty, and grants brief breathing room. Pressing `Space` early does nothing.
 
 - **Small Asteroid (1 HP):** `+100` pts
-- **Crystal Spire (2 HP):** `+180` pts
+- **Tumbling Debris (1 HP):** `+130` pts
+- **Alien Ship (2 HP, pursues player):** `+220` pts
 - **Large Asteroid (3 HP):** `+250` pts
-- **Aligned Direct Hit Bonus:** `+50` to `+200` extra pts (builds streak up to `×4`)
 
 | Key | Action |
 |---|---|
-| `WASD` / `↑↓←→` | Steer mining ship (auto-fire stays active automatically) |
+| `A` / `D` or `←` / `→` | Rotate 360° counter-clockwise / clockwise (precise tap, controlled ~2s/rev repeat) |
+| `W` / `↑` | Thrust forward along current heading with gentle space drift |
+| `S` / `↓` | Brake / damp drift velocity |
+| `Space` | Detonate Space Nuke when `NUKE READY` (clears all threats & pending portals) |
 | `p` | Pause / resume flight |
 | `t` | Cycle through all 8 gallery themes mid-flight |
 | `r` | Retry / restart flight |

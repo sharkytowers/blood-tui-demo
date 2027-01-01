@@ -617,18 +617,24 @@ test "shard run entry, exit, gallery preservation, no background tick, and repea
     assert app.contains("▶ g Shard Run")
     assert !app.contains("…")
 
-    // Launch directly into live play with 'g': initial hazards populated, spire clear of planet, explicit Auto-fire footer
+    // Launch directly into live arena play with 'g': starts near center, empty nuke meter, 3 pulsing portals (0 live hazards)
     let _ = send_key(mut app, mut s, 'g')
     assert s.mode == AppMode.ShardRun
     assert s.game.phase == GamePhase.Playing
     assert !s.game.paused
-    assert s.game.hazards.len() >= 3u64
-    // Initial CrystalSpire sits in lower half, clear of upper-right planet (py ~ 24%)
-    assert s.game.hazards[1u64].kind == HazardKind.CrystalSpire
-    assert s.game.hazards[1u64].y16 > (s.game.play_h.to_i64() / 2i64) * FX_SCALE
+    assert s.game.ship_x16 == 40i64 * FX_SCALE
+    assert s.game.angle == 0i64
+    assert s.game.nuke_ms == 0u64
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 3u64
     assert app.contains("SHARD RUN")
+    assert app.contains("↑000°")
+    assert app.contains("Nuke ░░░░░░░░")
+    assert !app.contains("NUKE READY")
     let g_footer = app.row(23u64)
-    assert std.text.contains(g_footer, "Auto-fire ON")
+    assert std.text.contains(g_footer, "A/D turn")
+    assert std.text.contains(g_footer, "W/S push/stop")
+    assert std.text.contains(g_footer, "Space nuke")
     assert std.text.contains(g_footer, "p play/pause")
     assert std.text.contains(g_footer, "q quit")
     assert !app.contains("…")
@@ -641,15 +647,16 @@ test "shard run entry, exit, gallery preservation, no background tick, and repea
     assert !app.contains("…")
     assert_clean_audit(app)
 
-    // Frequent sub-50ms ticks (20ms each) accumulate passive progress AND move low-velocity vertical drift!
+    // Frequent sub-50ms ticks (20ms each) accumulate progress, nuke charge, AND smooth low-speed vertical drift
     s.game.pops.clear()
+    s.game.portals.clear()
     s.game.hazards.clear()
     s.game.hazards.push(Hazard {
         kind: .RockSmall,
         x16: 65i64 * FX_SCALE,
         y16: 6i64 * FX_SCALE,
         vx16: -4i64,
-        vy16: 2i64, // gentle vertical drift that must NOT quantize to zero on 20ms frames
+        vy16: 2i64,
         hp: 1u8,
         max_hp: 1u8,
         hit_flash_ms: 0u64,
@@ -662,16 +669,19 @@ test "shard run entry, exit, gallery preservation, no background tick, and repea
         render_frame(mut app, mut s)
     }
     assert s.game.progress > prog0
+    assert s.game.nuke_ms == 800u64
     assert s.game.hazards.len() > 0u64 && s.game.hazards[0u64].y16 > y_drift0
 
-    // Repeated renders at the same timestamp must NOT advance game elapsed_ms or physics
+    // Repeated renders at the same timestamp must NOT advance elapsed_ms, nuke_ms, or bolts
     app.tick(80_000_000u64)
     render_frame(mut app, mut s)
     let t1 = s.game.elapsed_ms
+    let n1 = s.game.nuke_ms
     let bx1 = s.game.bolts.len()
     render_frame(mut app, mut s)
     render_frame(mut app, mut s)
     assert s.game.elapsed_ms == t1
+    assert s.game.nuke_ms == n1
     assert s.game.bolts.len() == bx1
 
     // Esc returns cleanly to gallery, preserves settings, and stops game ticks
@@ -682,102 +692,373 @@ test "shard run entry, exit, gallery preservation, no background tick, and repea
     assert s.effect == EffectKind.Starfield
     assert app.contains("BLOOD WIDGET GALLERY")
     let frozen_elapsed = s.game.elapsed_ms
+    let frozen_nuke = s.game.nuke_ms
     app.tick(1_000_000_000u64)
     render_frame(mut app, mut s)
     assert s.game.elapsed_ms == frozen_elapsed
+    assert s.game.nuke_ms == frozen_nuke
     assert_clean_audit(app)
 }
 
-test "shard run steering, bounds, auto-fire aim-assisted hits on rocks and spires, and scoring" {
+test "shard run 360 rotation, rate-limit, wraparound, thrust, brake, and straight multi-heading fire" {
     let s = State.new(0u64)
     let app = tui.TestApp.new<Msg>(80u16, 24u16)
     render_frame(mut app, mut s)
     let _ = send_key(mut app, mut s, 'g')
+    s.game.portals.clear()
+    s.game.hazards.clear()
 
-    // Responsive 2-axis WASD + arrow steering and playfield bounds
-    let x0 = s.game.ship_x16
-    let y0 = s.game.ship_y16
+    // 1. Single tap precision, immediate direction reversal, and 360-degree angle wrap both ways
+    assert s.game.angle == 0i64
     let _ = send_key(mut app, mut s, 'd')
-    assert s.game.ship_x16 > x0
-    let _ = send_key(mut app, mut s, 'w')
-    assert s.game.ship_y16 < y0
-    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
-    assert s.game.ship_y16 >= y0
-    for _ in 0..30 {
-        let _ = send_key(mut app, mut s, 'a')
-        let _ = send_key(mut app, mut s, 'w')
-    }
-    assert s.game.ship_x16 >= 3i64 * FX_SCALE
-    assert s.game.ship_y16 >= 2i64 * FX_SCALE
+    assert s.game.angle == 1i64
+    let _ = send_key(mut app, mut s, 'a') // immediate reversal allowed without waiting
+    assert s.game.angle == 0i64
+    app.tick(TURN_INTERVAL_NS)
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT) // wrap 0 -> 31 (348°)
+    assert s.game.angle == ANGLE_STEPS - 1i64
+    assert app.contains("348°")
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT) // immediate reversal wraps 31 -> 0 (000°)
+    assert s.game.angle == 0i64
+    assert app.contains("↑000°")
 
-    // Place aligned RockSmall, aligned CrystalSpire, AND an off-lane RockSmall far outside aim cone (dy=7 rows)
-    s.game.ship_x16 = 10i64 * FX_SCALE
-    s.game.ship_y16 = 10i64 * FX_SCALE
+    // 2. Sustained key-spam rate limit (~2s/rev) and zero runaway spin after release
+    app.tick(TURN_INTERVAL_NS)
+    let a_start = s.game.angle
+    for _ in 0..20 {
+        let _ = send_key(mut app, mut s, 'd')
+        app.tick(15_000_000u64) // 20 x 15ms = 300ms total spam
+    }
+    let delta_a = (s.game.angle - a_start + ANGLE_STEPS) % ANGLE_STEPS
+    assert delta_a >= 3i64 && delta_a <= 6i64
+    let a_released = s.game.angle
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.angle == a_released // zero runaway spin
+
+    // 3. Thrust along heading (single upward tap moves visibly >= 2 rows), gentle drift, brake, and wraparound
+    s.game.angle = 0i64 // 0° Up
+    s.game.ship_x16 = 40i64 * FX_SCALE
+    s.game.ship_y16 = 14i64 * FX_SCALE
     s.game.ship_vx16 = 0i64
     s.game.ship_vy16 = 0i64
-    s.game.hazards.clear()
+    app.tick(100_000_000u64)
+    let _ = send_key(mut app, mut s, 'w')
+    assert s.game.ship_vy16 < 0i64 && s.game.ship_vx16 == 0i64
+    for _ in 0..14 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    // Single upward tap visibly glides at least 2 rows upward!
+    assert s.game.ship_y16 <= 12i64 * FX_SCALE
+
+    s.game.angle = 8i64 // 90° Right
+    s.game.ship_vx16 = 0i64
+    s.game.ship_vy16 = 0i64
+    app.tick(100_000_000u64)
+    let _ = send_key(mut app, mut s, 'w')
+    assert s.game.ship_vx16 > 0i64
+    assert s.game.ship_vy16 == 0i64
+    let vx_peak = s.game.ship_vx16
+    let _ = send_key(mut app, mut s, 's') // active brake rapidly damps velocity
+    assert s.game.ship_vx16 < vx_peak
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    assert s.game.ship_vx16 == 0i64
+
+    // Wrap across top edge and right edge cleanly
+    s.game.angle = 0i64 // Up
+    s.game.ship_y16 = 2i64
+    s.game.ship_vy16 = -8i64
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.ship_y16 > (s.game.play_h.to_i64() / 2i64) * FX_SCALE
+
+    s.game.ship_x16 = (s.game.play_w.to_i64() * FX_SCALE) - 2i64
+    s.game.ship_vx16 = 10i64
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.ship_x16 < (s.game.play_w.to_i64() / 2i64) * FX_SCALE
+
+    // 4. Continuous straight auto-fire across multiple headings while turning (NO sideways snap to enemies)
+    s.game.ship_x16 = 40i64 * FX_SCALE
+    s.game.ship_y16 = 11i64 * FX_SCALE
+    s.game.ship_vx16 = 0i64
+    s.game.ship_vy16 = 0i64
     s.game.bolts.clear()
+    s.game.hazards.clear()
+    // Off-axis distractor rock far to lower-right: bolts must NOT bend sideways toward it
     s.game.hazards.push(Hazard {
         kind: .RockSmall,
-        x16: 26i64 * FX_SCALE,
-        y16: 11i64 * FX_SCALE, // aligned within +-1.25 rows -> triggers direct-hit bonus!
-        vx16: -4i64,
+        x16: 64i64 * FX_SCALE,
+        y16: 18i64 * FX_SCALE,
+        vx16: 0i64,
         vy16: 0i64,
         hp: 1u8,
         max_hp: 1u8,
         hit_flash_ms: 0u64,
         style_var: 0u8,
     })
+
+    // Fire heading 0 (Up)
+    s.game.angle = 0i64
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.bolts.len() == 1u64
+    assert s.game.bolts[0u64].vx16 == 0i64 && s.game.bolts[0u64].vy16 < 0i64
+
+    // Turn to heading 8 (Right) while bolt 0 is still flying -> bolt 0 keeps flying Up, bolt 1 flies Right!
+    s.game.angle = 8i64
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.bolts.len() == 2u64
+    assert s.game.bolts[0u64].vx16 == 0i64 && s.game.bolts[0u64].vy16 < 0i64
+    assert s.game.bolts[1u64].vx16 > 0i64 && s.game.bolts[1u64].vy16 == 0i64
+
+    // Turn to heading 12 (SE diagonal) -> bolt 2 flies SE with aspect-scaled vx > vy
+    s.game.angle = 12i64
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.bolts.len() == 3u64
+    let b_se = s.game.bolts[2u64]
+    assert b_se.vx16 > 0i64 && b_se.vy16 > 0i64 && b_se.vx16 > b_se.vy16
+    assert_clean_audit(app)
+}
+
+test "shard run portal telegraph to convergence, threat types, multi-HP, and 10s space nuke" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'g')
+
+    // 1. Initial 3 arrivals MUST telegraph as pulsing portals first (0 live hazards) with all 3 threat families
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 3u64
+    let p_alien_x = s.game.portals[0u64].x16
+    let p_alien_y = s.game.portals[0u64].y16
+    assert s.game.portals[0u64].kind == HazardKind.AlienShip
+    assert s.game.portals[1u64].kind == HazardKind.RockSmall
+    assert s.game.portals[2u64].kind == HazardKind.Debris
+    // Fair threat speeds: well below plasma bolt speed (19/11), with non-zero diagonal components,
+    // and lower-right rock portal kept well clear of upper-right planet (py ~ 22%)!
+    assert s.game.portals[1u64].y16 > (s.game.play_h.to_i64() / 2i64) * FX_SCALE
+    assert s.game.portals[1u64].vx16 < 0i64 && s.game.portals[1u64].vx16 >= -10i64
+    assert s.game.portals[1u64].vy16 < 0i64 && s.game.portals[1u64].vy16 >= -6i64
+    assert s.game.portals[2u64].vx16 > 0i64 && s.game.portals[2u64].vx16 <= 10i64
+    assert s.game.portals[2u64].vy16 < 0i64 && s.game.portals[2u64].vy16 >= -6i64
+
+    // Portal placed right on the ship deals ZERO damage while warning
+    s.game.portals.push(Portal {
+        kind: .RockSmall,
+        x16: s.game.ship_x16,
+        y16: s.game.ship_y16,
+        vx16: 0i64,
+        vy16: 0i64,
+        ttl_ms: 600u64,
+        style_var: 0u8,
+    })
+    for _ in 0..4 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.shields == START_SHIELDS
+    let _ = s.game.portals.pop()? // remove synthetic overlap portal before materialization
+
+    // Prevent auto-fire from destroying the top alien before we inspect materialization & convergence
+    s.game.angle = 16i64 // face Down while portals materialize
+    for _ in 0..22 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    // All 3 initial portals materialized into AlienShip, RockSmall, and Debris and converged inward!
+    let saw_alien = false
+    let saw_rock = false
+    let saw_debris = false
+    for i in 0..s.game.hazards.len() {
+        let h = s.game.hazards[i]
+        if h.kind is .AlienShip {
+            saw_alien = true
+            assert h.y16 > p_alien_y // converged downward from above!
+            assert h.max_hp == 2u8
+        } else if h.kind is .RockSmall {
+            saw_rock = true
+            assert h.x16 < (s.game.play_w.to_i64() * 82i64 / 100i64) * FX_SCALE
+        } else if h.kind is .Debris {
+            saw_debris = true
+            assert h.y16 < (s.game.play_h.to_i64() * 80i64 / 100i64) * FX_SCALE // converged upward from below!
+        }
+    }
+    assert saw_alien && saw_rock && saw_debris && p_alien_x == s.game.ship_x16
+
+    // 2. Multi-HP check: RockLarge takes 3 hits to destroy and awards +250 pts
+    s.game.hazards.clear()
+    s.game.portals.clear()
+    s.game.bolts.clear()
+    s.game.score = 0u64
+    s.game.angle = 8i64 // Right
+    s.game.ship_x16 = 20i64 * FX_SCALE
+    s.game.ship_y16 = 11i64 * FX_SCALE
     s.game.hazards.push(Hazard {
-        kind: .CrystalSpire,
-        x16: 40i64 * FX_SCALE,
-        y16: 10i64 * FX_SCALE,
-        vx16: -4i64,
+        kind: .RockLarge,
+        x16: 30i64 * FX_SCALE,
+        y16: 11i64 * FX_SCALE,
+        vx16: 0i64,
+        vy16: 0i64,
+        hp: 3u8,
+        max_hp: 3u8,
+        hit_flash_ms: 0u64,
+        style_var: 2u8,
+    })
+    // Fire exactly 1 bolt -> drops HP 3 -> 2 (survives!)
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    for _ in 0..4 {
+        s.game.fire_cd_ms = 999u64
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.hazards.len() == 1u64 && s.game.hazards[0u64].hp == 2u8
+    // Fire remaining hits -> destroys RockLarge and scores +250
+    s.game.fire_cd_ms = 0u64
+    for _ in 0..16 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.score >= 250u64
+
+    // 3. Space Nuke: empty on start/retry, exact 10s charge, early Space does nothing (no queue),
+    // clears all live hazards (incl. multi-HP) + pending portals, resets empty, freezes on pause/undersize, reusable!
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_count == 0u64
+    assert !app.contains("NUKE READY")
+
+    // Advance 9.90s active play including fractional-ms intervals (300 x 3.333333ms = exact 1000ms, no lost drift!)
+    s.game.portals.clear()
+    s.game.hazards.clear()
+    for _ in 0..300 {
+        s.game.invuln_ms = 500u64
+        app.tick(3_333_334u64) // 300 x 3.333334ms = 1_000_000_200ns -> exact 1000ms!
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    assert s.game.nuke_ms == 1000u64
+    for _ in 0..89 {
+        s.game.invuln_ms = 500u64
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == 9900u64
+    assert !app.contains("NUKE READY")
+
+    // Seed multi-HP RockLarge, AlienShip, and pending Portal; press Space BEFORE 10s -> does NOTHING, no queue!
+    s.game.hazards.clear()
+    s.game.portals.clear()
+    s.game.hazards.push(Hazard {
+        kind: .RockLarge,
+        x16: 64i64 * FX_SCALE,
+        y16: 18i64 * FX_SCALE,
+        vx16: 0i64,
+        vy16: 0i64,
+        hp: 3u8,
+        max_hp: 3u8,
+        hit_flash_ms: 0u64,
+        style_var: 0u8,
+    })
+    s.game.hazards.push(Hazard {
+        kind: .AlienShip,
+        x16: 14i64 * FX_SCALE,
+        y16: 18i64 * FX_SCALE,
+        vx16: 0i64,
         vy16: 0i64,
         hp: 2u8,
         max_hp: 2u8,
         hit_flash_ms: 0u64,
         style_var: 1u8,
     })
-    s.game.hazards.push(Hazard {
-        kind: .RockSmall,
-        x16: 52i64 * FX_SCALE,
-        y16: 3i64 * FX_SCALE, // 7 rows above ship -> outside +-2.25 aim cone, untouched without steering!
-        vx16: -3i64,
-        vy16: 0i64,
-        hp: 1u8,
-        max_hp: 1u8,
-        hit_flash_ms: 0u64,
+    s.game.portals.push(Portal {
+        kind: .Debris,
+        x16: 16i64 * FX_SCALE,
+        y16: 4i64 * FX_SCALE,
+        vx16: 2i64,
+        vy16: 1i64,
+        ttl_ms: 900u64,
         style_var: 2u8,
     })
+    let early_act = send_key(mut app, mut s, ' ')
+    assert early_act == tui.Action.None
+    assert s.game.nuke_count == 0u64
+    assert s.game.hazards.len() == 2u64
+    assert s.game.portals.len() == 1u64
 
-    // Step in 50ms ticks: aligned targets get blasted with bonus (> 280 base), off-lane rock survives!
-    for _ in 0..38 {
-        app.tick(50_000_000u64)
-        render_frame(mut app, mut s)
-    }
-    assert s.game.cleared >= 2u64
-    assert s.game.direct_hits >= 2u64
-    assert s.game.score >= 430u64 // 100+50 + 180+100 = 430 with alignment streak bonuses!
-    assert s.game.hazards.len() >= 1u64
-    assert s.game.progress > 0u64
-    assert app.contains("Score ")
+    // Final 100ms reaches EXACTLY 10_000ms -> literal "NUKE READY" appears and no queued nuke auto-fired
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == NUKE_CHARGE_MS
+    assert s.game.nuke_count == 0u64
+    assert app.contains("NUKE READY")
+    assert !app.contains("…")
     assert_clean_audit(app)
 
-    // Pacing sanity (pure sim): stationary flight must NOT clear in 15s, and finishes within ~45s
-    let g_pace = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
-    let now_p = 0u64
-    for _ in 0..300 {
-        now_p += 50_000_000u64
-        step_game(mut g_pace, now_p, 80u16, 24u16)
+    // Press Space NOW -> destroys ALL hazards (incl. 3-HP RockLarge & 2-HP AlienShip) AND cancels all pending portals!
+    let score_before_nuke = s.game.score
+    let nuke_act = send_key(mut app, mut s, ' ')
+    assert nuke_act == tui.Action.Redraw
+    assert s.game.nuke_count == 1u64
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_wave_ms > 0u64
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 0u64
+    assert s.game.score >= score_before_nuke + 470u64
+    assert !app.contains("NUKE READY")
+    assert app.contains("Nuke ░░░░░░░░")
+    assert_clean_audit(app)
+
+    // Nuke charge freezes while paused AND while undersized
+    let _ = send_key(mut app, mut s, 'p')
+    for _ in 0..20 {
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
     }
-    assert g_pace.phase == GamePhase.Playing
-    assert g_pace.progress < REEF_GOAL
-    for _ in 0..700 {
-        now_p += 50_000_000u64
-        step_game(mut g_pace, now_p, 80u16, 24u16)
+    assert s.game.nuke_ms == 0u64
+    let _ = send_key(mut app, mut s, 'p')
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    for _ in 0..20 {
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 36u16, 12u16)
     }
-    assert !(g_pace.phase is .Playing)
+    assert s.game.nuke_ms == 0u64
+
+    // Resize back to 80x24 and recharge a SECOND nuke for reuse!
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    for _ in 0..100 {
+        s.game.invuln_ms = 500u64
+        s.game.hazards.clear()
+        s.game.portals.clear()
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == NUKE_CHARGE_MS
+    assert app.contains("NUKE READY")
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.game.nuke_count == 2u64
+    assert s.game.nuke_ms == 0u64
+
+    // Retry resets nuke charge & count to 0
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_count == 0u64
+    assert !app.contains("NUKE READY")
 }
 
 test "shard run shields, hit cooldown, pause, victory, game over, retry, themes, and sizes" {
@@ -792,7 +1073,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
         kind: .RockSmall,
         x16: s.game.ship_x16 + 8i64,
         y16: s.game.ship_y16,
-        vx16: -6i64,
+        vx16: -4i64,
         vy16: 0i64,
         hp: 1u8,
         max_hp: 1u8,
@@ -809,7 +1090,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
         kind: .RockSmall,
         x16: s.game.ship_x16 + 4i64,
         y16: s.game.ship_y16,
-        vx16: -6i64,
+        vx16: -4i64,
         vy16: 0i64,
         hp: 1u8,
         max_hp: 1u8,
@@ -820,7 +1101,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     render_frame(mut app, mut s)
     assert s.game.shields == START_SHIELDS - 1u8
 
-    // Pause freezes game time and shows overlay with zero truncation at 80x24; resume works cleanly
+    // Pause freezes game time, ignores Space (must NOT unpause!), and shows clean overlay at 80x24
     let _ = send_key(mut app, mut s, 'p')
     assert s.game.paused
     assert app.contains("FLIGHT PAUSED")
@@ -830,18 +1111,27 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     assert !app.contains("…")
     assert_clean_audit(app)
     let paused_ms = s.game.elapsed_ms
+    let _ = send_key(mut app, mut s, ' ') // Space while paused must NOT unpause or activate Resume!
+    assert s.game.paused
+    assert app.contains("FLIGHT PAUSED")
     app.tick(1_000_000_000u64)
     render_frame(mut app, mut s)
     assert s.game.elapsed_ms == paused_ms
     let _ = send_key(mut app, mut s, 'p')
     assert !s.game.paused
 
-    // Trigger Victory state and verify overlay + retry ('r') reset
+    // Trigger Victory state (nuke freezes on end, Space must NOT restart!) and verify overlay + retry ('r')
     s.game.progress = REEF_GOAL
     app.tick(60_000_000u64)
     render_frame(mut app, mut s)
     assert s.game.phase == GamePhase.Victory
-    assert app.contains("REEF CLEARED!")
+    assert app.contains("ARENA CLEARED!")
+    let _ = send_key(mut app, mut s, ' ') // Space on end overlay must NOT activate Retry!
+    assert s.game.phase == GamePhase.Victory
+    let end_nuke = s.game.nuke_ms
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == end_nuke
     assert_clean_audit(app)
 
     let _ = send_key(mut app, mut s, 'r')
@@ -849,6 +1139,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     assert s.game.shields == START_SHIELDS
     assert s.game.score == 0u64
     assert s.game.progress == 0u64
+    assert s.game.nuke_ms == 0u64
 
     // Trigger GameOver when final shield is lost
     s.game.shields = 1u8
@@ -857,7 +1148,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
         kind: .RockLarge,
         x16: s.game.ship_x16 + 4i64,
         y16: s.game.ship_y16,
-        vx16: -5i64,
+        vx16: -4i64,
         vy16: 0i64,
         hp: 3u8,
         max_hp: 3u8,
@@ -870,7 +1161,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     assert app.contains("SHIELDS DEPLETED")
     assert_clean_audit(app)
 
-    // Retry and cycle all 8 themes mid-flight with 't', checking Blood Red flavor & audits
+    // Retry and cycle all 8 themes mid-flight with 't', checking Blood Red flavor & audits across rotations
     let _ = send_key(mut app, mut s, 'r')
     for _ in 0..PALETTE_COUNT {
         let _ = send_key(mut app, mut s, 't')
@@ -878,12 +1169,16 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
         assert !app.contains("…")
     }
     s.palette = Palette.BloodRed
-    render_frame(mut app, mut s)
-    assert app.contains("BLOOD FLIGHT")
-    assert app.contains("♥")
-    assert_clean_audit(app)
+    for oct in 0..8 {
+        s.game.angle = (oct * 4u64).to_i64()
+        render_frame(mut app, mut s)
+        assert app.contains("BLOOD FLIGHT")
+        assert app.contains("♥")
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
 
-    // Monochrome 80x24, large 120x40, and helpful tiny 36x12 fallback all pass audits
+    // Monochrome 80x24, large 120x40 (showing full Arena footer + Space nuke), and tiny 36x12 fallback
     let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
     render_frame(mut mono, mut s)
     assert_clean_audit(mono)
@@ -892,9 +1187,14 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     render_frame(mut app, mut s)
     assert s.game.play_w == 120u16
     assert s.game.play_h == 38u16
+    let wide_footer = app.row(39u64)
+    assert std.text.contains(wide_footer, "Space nuke")
+    assert std.text.contains(wide_footer, "Auto-fire ON")
+    assert std.text.contains(wide_footer, "p play/pause")
+    assert !app.contains("…")
     assert_clean_audit(app)
 
-    // Undersized 36x12 replaces flight UI with clean centered notice, freezes sim, and preserves ship position
+    // Undersized 36x12 replaces flight UI with clean centered notice, freezes sim/input, and preserves ship position
     s.game.ship_x16 = 50i64 * FX_SCALE
     s.game.ship_y16 = 18i64 * FX_SCALE
     let saved_x = s.game.ship_x16
@@ -909,7 +1209,7 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     assert_clean_audit(app)
 
     app.tick(1_000_000_000u64)
-    let _ = send_key(mut app, mut s, 'w') // steering ignored while undersized
+    let _ = send_key(mut app, mut s, 'w') // flight keys ignored while undersized
     render_frame(mut app, mut s)
     assert s.game.elapsed_ms == saved_ms
     assert s.game.ship_x16 == saved_x

@@ -1,8 +1,10 @@
-/// "Shard Run" — Original side-scrolling asteroid mining flight for the Blood Widget Gallery.
-/// Features fixed-step 20Hz physics, automatic plasma fire with moderate aim assist and
-/// center-line alignment bonuses, responsive WASD/Arrow steering, irregular textured asteroids,
-/// crystal reef spires, forgiving shields with hit cooldown, curved shaded ringed planet backdrop
-/// (or Blood Moon + bat-winged ship in Blood Red), and full 8-theme + monochrome support.
+/// "Shard Run" — Original 360-degree space arena shooter for the Blood Widget Gallery.
+/// Features 32-step aspect-aware rotation (precise taps + controlled ~2s/rev sustained turn),
+/// thrust with gentle drift and active braking, edge wraparound, continuous straight auto-fire
+/// along the current heading, omnidirectional converging threats (asteroids, tumbling debris,
+/// and pursuing alien ships) with ~1s pulsing arrival portals, an exact 10s Space nuke meter
+/// ("NUKE READY") with themed expanding blast waves, Blood Flight vampire bat-ship styling,
+/// and full 8-theme + monochrome support.
 namespace blood_tui_demo
 
 /// Fixed-point sub-cell scale (`16` units = `1` terminal cell).
@@ -12,17 +14,40 @@ priv const MAX_DT_MS: u64 = 120u64
 pub const MIN_TERM_COLS: u16 = 44u16
 pub const MIN_TERM_ROWS: u16 = 16u16
 
-/// Target clearance goal (1000 permille = Reef Cleared!).
+/// 32 discrete headings (`11.25°` per step; `0 = Up/0°`, `8 = Right/90°`, `16 = Down/180°`, `24 = Left/270°`).
+pub const ANGLE_STEPS: i64 = 32i64
+/// Controlled sustained rotation cadence (`62.5ms` per step -> `32 * 62.5ms = 2.00s` per 360° rev).
+pub const TURN_INTERVAL_NS: u64 = 62_500_000u64
+priv const THRUST_INTERVAL_NS: u64 = 55_000_000u64
+
+/// Arena clearance goal (`1000` permille = Sector Cleared!).
 pub const REEF_GOAL: u64 = 1000u64
 pub const START_SHIELDS: u8 = 4u8
 priv const SHIELD_COOLDOWN_MS: u64 = 1800u64
-priv const FIRE_INTERVAL_MS: u64 = 220u64
-priv const GRACE_MS: u64 = 1700u64
-/// Moderate vertical aim-assist cone (`+-36` = `+-2.25` rows): keeps auto-fire friendly while
-/// making vertical steering toward targets clearly pay off.
-priv const AIM_CONE_Y16: i64 = 36i64
-/// Center-line alignment window (`+-20` = `+-1.25` rows) awarding direct-hit streak bonuses.
-priv const ALIGN_BONUS_Y16: i64 = 20i64
+priv const FIRE_INTERVAL_MS: u64 = 185u64
+/// Telegraph duration before every initial and subsequent arrival materializes (`~1.0s`).
+pub const PORTAL_WARN_MS: u64 = 1000u64
+/// Active-play charge duration for Space Nuke (`10.0s` exact).
+pub const NUKE_CHARGE_MS: u64 = 10_000u64
+priv const NUKE_WAVE_MS: u64 = 650u64
+
+/// Terminal cell aspect weights (`~1.8:1` cols per row so 45° diagonals look visually 45°).
+priv const ASPECT_X: i64 = 18i64
+priv const ASPECT_Y: i64 = 10i64
+
+/// 32-step unit direction vectors scaled by 1000 (`0 = Up (0,-1000)`, clockwise).
+pub const HEAD_DX: [i64; 32] = [
+    0i64, 195i64, 383i64, 556i64, 707i64, 831i64, 924i64, 981i64,
+    1000i64, 981i64, 924i64, 831i64, 707i64, 556i64, 383i64, 195i64,
+    0i64, -195i64, -383i64, -556i64, -707i64, -831i64, -924i64, -981i64,
+    -1000i64, -981i64, -924i64, -831i64, -707i64, -556i64, -383i64, -195i64,
+]
+pub const HEAD_DY: [i64; 32] = [
+    -1000i64, -981i64, -924i64, -831i64, -707i64, -556i64, -383i64, -195i64,
+    0i64, 195i64, 383i64, 556i64, 707i64, 831i64, 924i64, 981i64,
+    1000i64, 981i64, 924i64, 831i64, 707i64, 556i64, 383i64, 195i64,
+    0i64, -195i64, -383i64, -556i64, -707i64, -831i64, -924i64, -981i64,
+]
 
 @derive(Copy, std.Eq, std.Show)
 pub enum GamePhase {
@@ -35,7 +60,8 @@ pub enum GamePhase {
 pub enum HazardKind {
     RockSmall,
     RockLarge,
-    CrystalSpire,
+    Debris,
+    AlienShip,
 }
 
 @derive(Copy)
@@ -44,6 +70,7 @@ pub struct Bolt {
     pub y16: i64,
     pub vx16: i64, // fixed-point units per 50ms sim tick
     pub vy16: i64,
+    pub dir_glyph: u8,
 }
 
 @derive(Copy)
@@ -59,11 +86,23 @@ pub struct Hazard {
     pub style_var: u8,
 }
 
+/// Pending arrival warning marker pulsing at its exact materialization point for ~1s.
+@derive(Copy)
+pub struct Portal {
+    pub kind: HazardKind,
+    pub x16: i64,
+    pub y16: i64,
+    pub vx16: i64,
+    pub vy16: i64,
+    pub ttl_ms: u64,
+    pub style_var: u8,
+}
+
 @derive(Copy)
 pub struct Spark {
     pub x16: i64,
     pub y16: i64,
-    pub vx16: i64, // fixed-point units per 50ms sim tick
+    pub vx16: i64,
     pub vy16: i64,
     pub ttl_ms: u64,
     pub tier: u8,
@@ -79,7 +118,7 @@ pub struct ScorePop {
     pub bonus: bool = false,
 }
 
-/// Complete mutable state of one Shard Run flight.
+/// Complete mutable state of one Shard Run 360-degree arena flight.
 pub struct GameState {
     pub phase: GamePhase = .Playing,
     pub paused: bool = false,
@@ -88,23 +127,35 @@ pub struct GameState {
     pub last_ns: u64 = 0u64,
     pub elapsed_ms: u64 = 0u64,
     pub sim_accum_ms: u64 = 0u64,
-    pub ship_x16: i64 = 192i64,
-    pub ship_y16: i64 = 160i64,
+    pub sim_ticks: u64 = 0u64,
+    pub ship_x16: i64 = 640i64,
+    pub ship_y16: i64 = 176i64,
     pub ship_vx16: i64 = 0i64,
     pub ship_vy16: i64 = 0i64,
+    pub angle: i64 = 0i64,
+    pub next_turn_ns: u64 = 0u64,
+    pub last_turn_dir: i64 = 0i64,
+    pub next_thrust_ns: u64 = 0u64,
+    pub thrust_flash_ms: u64 = 0u64,
+    pub brake_flash_ms: u64 = 0u64,
     pub shields: u8 = START_SHIELDS,
     pub invuln_ms: u64 = 0u64,
-    pub fire_cd_ms: u64 = 80u64,
-    pub spawn_cd_ms: u64 = GRACE_MS,
+    pub fire_cd_ms: u64 = 120u64,
+    pub spawn_cd_ms: u64 = 1500u64,
+    pub spawn_seq: u64 = 0u64,
+    pub nuke_ms: u64 = 0u64,
+    pub nuke_count: u64 = 0u64,
+    pub nuke_wave_ms: u64 = 0u64,
+    pub nuke_origin_x16: i64 = 640i64,
+    pub nuke_origin_y16: i64 = 176i64,
     pub score: u64 = 0u64,
     pub cleared: u64 = 0u64,
-    pub direct_hits: u64 = 0u64,
-    pub streak: u64 = 0u64,
     pub cleared_prog: u64 = 0u64,
     pub progress: u64 = 0u64,
     pub play_w: u16 = 80u16,
     pub play_h: u16 = 22u16,
     pub bolts: Vec<Bolt> = [],
+    pub portals: Vec<Portal> = [],
     pub hazards: Vec<Hazard> = [],
     pub sparks: Vec<Spark> = [],
     pub pops: Vec<ScorePop> = [],
@@ -117,6 +168,94 @@ pub fn game_playfield_size(vw: u16, vh: u16) -> (u16, u16) {
     (pw, ph)
 }
 
+/// Returns heading angle in integer degrees `0..359` (`0° = Up`, `90° = Right`, `180° = Down`, `270° = Left`).
+pub fn heading_degrees(angle: i64) -> u64 {
+    let a = ((angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS
+    ((a * 360i64) / ANGLE_STEPS).to_u64()
+}
+
+priv fn heading_arrow(angle: i64) -> str {
+    let oct = (((angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS + 2i64) / 4i64 % 8i64
+    match oct {
+        0 => "↑",
+        1 => "↗",
+        2 => "→",
+        3 => "↘",
+        4 => "↓",
+        5 => "↙",
+        6 => "←",
+        _ => "↖",
+    }
+}
+
+priv fn pad3_deg(deg: u64) -> str {
+    if deg < 10u64 { "00${deg}" } else if deg < 100u64 { "0${deg}" } else { "${deg}" }
+}
+
+priv fn wrap_coord(val: i64, max_v: i64) -> i64 {
+    if max_v <= 0i64 { return 0i64 }
+    let m = val % max_v
+    if m < 0i64 { m + max_v } else { m }
+}
+
+priv fn next_rand(mut g: GameState) -> u64 {
+    g.rng_step += 1u64
+    splitmix64(g.seed ^ g.rng_step.wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+}
+
+priv fn hazard_hp(kind: HazardKind) -> u8 {
+    match kind {
+        .RockSmall => 1u8,
+        .RockLarge => 3u8,
+        .Debris => 1u8,
+        .AlienShip => 2u8,
+    }
+}
+
+priv fn hazard_half_extents(kind: HazardKind) -> (i64, i64) {
+    match kind {
+        .RockSmall => (22i64, 14i64),
+        .RockLarge => (42i64, 24i64),
+        .Debris => (22i64, 14i64),
+        .AlienShip => (34i64, 20i64),
+    }
+}
+
+priv fn hazard_points(kind: HazardKind) -> u64 {
+    match kind {
+        .RockSmall => 100u64,
+        .RockLarge => 250u64,
+        .Debris => 130u64,
+        .AlienShip => 220u64,
+    }
+}
+
+/// Computes an aspect-scaled velocity vector pointing from `(fx, fy)` toward `(tx, ty)`.
+/// `speed` is scaled against `norm * 100` so threats move smoothly (~3-7 cols/s, ~2-4 rows/s),
+/// well below plasma bolts (19/11) and ship top speed (18/10), with guaranteed non-zero components
+/// on diagonal approaches.
+priv fn aim_velocity(fx16: i64, fy16: i64, tx16: i64, ty16: i64, speed: i64) -> (i64, i64) {
+    let dx = (tx16 - fx16) * ASPECT_Y
+    let dy = (ty16 - fy16) * ASPECT_X
+    let adx = if dx < 0i64 { -dx } else { dx }
+    let ady = if dy < 0i64 { -dy } else { dy }
+    let norm = std.num.max<i64>(1i64, std.num.max<i64>(adx, ady) + std.num.min<i64>(adx, ady) / 2i64)
+    let vx = (dx * speed * ASPECT_X) / (norm * 100i64)
+    let vy = (dy * speed * ASPECT_Y) / (norm * 100i64)
+    if vx == 0i64 && adx * 3i64 >= ady && dx != 0i64 {
+        vx = if dx > 0i64 { 1i64 } else { -1i64 }
+    }
+    if vy == 0i64 && ady * 3i64 >= adx && dy != 0i64 {
+        vy = if dy > 0i64 { 1i64 } else { -1i64 }
+    }
+    if vx == 0i64 && vy == 0i64 {
+        vx = if dx < 0i64 { -1i64 } else { 1i64 }
+    }
+    (vx, vy)
+}
+
+/// Creates a fresh arena flight starting near center with 3 initial pulsing portals
+/// (Asteroid, Debris, and Alien Ship) converging from varied directions.
 pub fn GameState.new(seed: u64) -> GameState {
     GameState.start(0u64, seed, 80u16, 22u16)
 }
@@ -125,8 +264,11 @@ pub fn GameState.start(now_ns: u64, seed: u64, play_w: u16, play_h: u16) -> Game
     let mixed = splitmix64(seed ^ 0x51A2_D901_3344_7788u64)
     let eff_w = if play_w >= MIN_TERM_COLS { play_w } else { 80u16 }
     let eff_h = if play_h + 2u16 >= MIN_TERM_ROWS { play_h } else { 22u16 }
-    let sx = if eff_w > 18u16 { 10i64 } else { (eff_w / 4u16).to_i64() }
-    let sy = (eff_h / 2u16).to_i64()
+    let cx = (eff_w / 2u16).to_i64()
+    let cy = ((eff_h * 52u16) / 100u16).to_i64()
+    let sx16 = cx * FX_SCALE
+    let sy16 = cy * FX_SCALE
+
     let g = GameState {
         phase: .Playing,
         paused: false,
@@ -135,225 +277,313 @@ pub fn GameState.start(now_ns: u64, seed: u64, play_w: u16, play_h: u16) -> Game
         last_ns: now_ns,
         elapsed_ms: 0u64,
         sim_accum_ms: 0u64,
-        ship_x16: sx * FX_SCALE,
-        ship_y16: sy * FX_SCALE,
+        sim_ticks: 0u64,
+        ship_x16: sx16,
+        ship_y16: sy16,
         ship_vx16: 0i64,
         ship_vy16: 0i64,
+        angle: 0i64,
+        next_turn_ns: now_ns,
+        last_turn_dir: 0i64,
+        next_thrust_ns: now_ns,
+        thrust_flash_ms: 0u64,
+        brake_flash_ms: 0u64,
         shields: START_SHIELDS,
         invuln_ms: 0u64,
-        fire_cd_ms: 80u64,
-        spawn_cd_ms: GRACE_MS,
+        fire_cd_ms: 120u64,
+        spawn_cd_ms: 1450u64,
+        spawn_seq: 3u64,
+        nuke_ms: 0u64,
+        nuke_count: 0u64,
+        nuke_wave_ms: 0u64,
+        nuke_origin_x16: sx16,
+        nuke_origin_y16: sy16,
         score: 0u64,
         cleared: 0u64,
-        direct_hits: 0u64,
-        streak: 0u64,
         cleared_prog: 0u64,
         progress: 0u64,
         play_w: eff_w,
         play_h: eff_h,
-        bolts: Vec.with_capacity<Bolt>(24u64),
+        bolts: Vec.with_capacity<Bolt>(32u64),
+        portals: Vec.with_capacity<Portal>(12u64),
         hazards: Vec.with_capacity<Hazard>(24u64),
-        sparks: Vec.with_capacity<Spark>(48u64),
+        sparks: Vec.with_capacity<Spark>(72u64),
         pops: Vec.with_capacity<ScorePop>(12u64),
     }
-    // Populate 3 safe initial hazards arranged clearly away from the upper-right ringed planet
-    // (planet sits near x=76%, y=24%), giving an inviting first frame and an easy early hit.
+
+    // Seed 3 initial arrivals as pulsing portals (~1s telegraph before materializing):
+    // Alien Ship directly above (easy early sightline), Asteroid lower-right (clear of upper-right planet),
+    // and Debris lower-left.
     let pw = eff_w.to_i64()
     let ph = eff_h.to_i64()
-    let y_mid = std.num.clamp<i64>(sy + 1i64, 3i64, ph - 4i64)
-    let y_low = std.num.clamp<i64>((ph * 74i64) / 100i64, sy + 2i64, ph - 4i64)
-    let y_upper_left = std.num.clamp<i64>((ph * 30i64) / 100i64, 3i64, ph - 4i64)
-    let x1 = std.num.max<i64>(sx + 24i64, (pw * 54i64) / 100i64)
-    let x2 = std.num.max<i64>(x1 + 14i64, (pw * 72i64) / 100i64)
-    let x3 = std.num.max<i64>(x2 + 10i64, (pw * 92i64) / 100i64)
-    g.hazards.push(Hazard {
-        kind: .RockSmall,
-        x16: x1 * FX_SCALE,
-        y16: y_mid * FX_SCALE,
-        vx16: -6i64,
-        vy16: 0i64,
-        hp: 1u8,
-        max_hp: 1u8,
-        hit_flash_ms: 0u64,
+    let p_top_x = sx16
+    let p_top_y = std.num.max<i64>(2i64, (ph * 14i64) / 100i64) * FX_SCALE
+    let (tvx, tvy) = aim_velocity(p_top_x, p_top_y, sx16, sy16, 28i64)
+    g.portals.push(Portal {
+        kind: .AlienShip,
+        x16: p_top_x,
+        y16: p_top_y,
+        vx16: tvx,
+        vy16: tvy,
+        ttl_ms: PORTAL_WARN_MS,
         style_var: 0u8,
     })
-    g.hazards.push(Hazard {
-        kind: .CrystalSpire,
-        x16: x2 * FX_SCALE,
-        y16: y_low * FX_SCALE,
-        vx16: -5i64,
-        vy16: 0i64,
-        hp: 2u8,
-        max_hp: 2u8,
-        hit_flash_ms: 0u64,
+
+    let p_lr_x = std.num.min<i64>(pw - 5i64, (pw * 82i64) / 100i64) * FX_SCALE
+    let p_lr_y = std.num.min<i64>(ph - 3i64, (ph * 78i64) / 100i64) * FX_SCALE
+    let (lrvx, lrvy) = aim_velocity(p_lr_x, p_lr_y, sx16, sy16, 30i64)
+    g.portals.push(Portal {
+        kind: .RockSmall,
+        x16: p_lr_x,
+        y16: p_lr_y,
+        vx16: lrvx,
+        vy16: lrvy,
+        ttl_ms: PORTAL_WARN_MS + 100u64,
         style_var: 1u8,
     })
-    g.hazards.push(Hazard {
-        kind: .RockLarge,
-        x16: x3 * FX_SCALE,
-        y16: y_upper_left * FX_SCALE,
-        vx16: -5i64,
-        vy16: 1i64,
-        hp: 3u8,
-        max_hp: 3u8,
-        hit_flash_ms: 0u64,
+
+    let p_bl_x = std.num.max<i64>(4i64, (pw * 16i64) / 100i64) * FX_SCALE
+    let p_bl_y = std.num.min<i64>(ph - 3i64, (ph * 80i64) / 100i64) * FX_SCALE
+    let (blvx, blvy) = aim_velocity(p_bl_x, p_bl_y, sx16, sy16, 34i64)
+    g.portals.push(Portal {
+        kind: .Debris,
+        x16: p_bl_x,
+        y16: p_bl_y,
+        vx16: blvx,
+        vy16: blvy,
+        ttl_ms: PORTAL_WARN_MS + 200u64,
         style_var: 2u8,
     })
     g
 }
 
-priv fn next_rand(mut g: GameState) -> u64 {
-    g.rng_step += 1u64
-    splitmix64(g.seed ^ g.rng_step.wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
-}
-
-priv fn clamp_ship(mut g: GameState) {
-    let min_x = 3i64 * FX_SCALE
-    let max_x_cells = if g.play_w > 14u16 { (g.play_w - 8u16).to_i64() } else { 4i64 }
-    let max_x = std.num.max<i64>(min_x, max_x_cells * FX_SCALE)
-    let min_y = 2i64 * FX_SCALE
-    let max_y_cells = if g.play_h > 5u16 { (g.play_h - 3u16).to_i64() } else { 2i64 }
-    let max_y = std.num.max<i64>(min_y, max_y_cells * FX_SCALE)
-    g.ship_x16 = std.num.clamp<i64>(g.ship_x16, min_x, max_x)
-    g.ship_y16 = std.num.clamp<i64>(g.ship_y16, min_y, max_y)
-}
-
-/// Immediate responsive steering impulse + gentle momentum for WASD / Arrow keys.
-pub fn steer_ship(mut g: GameState, dx: i64, dy: i64) {
-    if g.paused || !(g.phase is .Playing) { return }
-    g.ship_x16 += dx * 32i64
-    g.ship_y16 += dy * 20i64
-    g.ship_vx16 = std.num.clamp<i64>(g.ship_vx16 + dx * 6i64, -14i64, 14i64)
-    g.ship_vy16 = std.num.clamp<i64>(g.ship_vy16 + dy * 4i64, -9i64, 9i64)
-    clamp_ship(mut g)
-}
-
-priv fn hazard_half_extents(kind: HazardKind) -> (i64, i64) {
-    match kind {
-        .RockSmall => (22i64, 14i64),
-        .RockLarge => (42i64, 24i64),
-        .CrystalSpire => (22i64, 34i64),
+/// Rotates the ship by one `11.25°` step (`dir = -1` CCW, `+1` CW).
+/// Single taps respond immediately; reversing direction responds immediately;
+/// sustained key repeat is rate-limited to `TURN_INTERVAL_NS` (~2.0s per full 360° rev)
+/// with zero runaway spin upon release.
+pub fn rotate_ship(mut g: GameState, dir: i64, now_ns: u64) -> bool {
+    if g.paused || !(g.phase is .Playing) || dir == 0i64 { return false }
+    let reversing = g.last_turn_dir != 0i64 && g.last_turn_dir != dir
+    if !reversing && now_ns < g.next_turn_ns {
+        return false
     }
+    g.angle = ((g.angle + dir) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+    g.last_turn_dir = dir
+    g.next_turn_ns = now_ns + TURN_INTERVAL_NS
+    true
 }
 
-priv fn hazard_points(kind: HazardKind) -> u64 {
-    match kind {
-        .RockSmall => 100u64,
-        .RockLarge => 250u64,
-        .CrystalSpire => 180u64,
+/// Thrusts along the ship's current 32-step facing vector with aspect correction and speed cap.
+/// Even a single tap moves the craft visibly (~2+ rows vertically / ~4+ cols horizontally).
+pub fn thrust_ship(mut g: GameState, now_ns: u64) -> bool {
+    if g.paused || !(g.phase is .Playing) { return false }
+    if now_ns < g.next_thrust_ns {
+        g.thrust_flash_ms = 220u64
+        return false
     }
+    let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
+    let dvx = (HEAD_DX[idx] * 65i64 * ASPECT_X) / 100_000i64
+    let dvy = (HEAD_DY[idx] * 65i64 * ASPECT_Y) / 100_000i64
+    let nvx = g.ship_vx16 + dvx
+    let nvy = g.ship_vy16 + dvy
+    // Cap aspect-normalized speed so thrust stays easy and controllable across all 360 degrees
+    let max_vx = 18i64
+    let max_vy = 10i64
+    g.ship_vx16 = std.num.clamp<i64>(nvx, -max_vx, max_vx)
+    g.ship_vy16 = std.num.clamp<i64>(nvy, -max_vy, max_vy)
+    g.thrust_flash_ms = 220u64
+    g.next_thrust_ns = now_ns + THRUST_INTERVAL_NS
+    true
+}
+
+/// Active retro-brake (`S` / `↓`): rapidly damps drift velocity toward zero.
+pub fn brake_ship(mut g: GameState) -> bool {
+    if g.paused || !(g.phase is .Playing) { return false }
+    let nvx = (g.ship_vx16 * 45i64) / 100i64
+    let nvy = (g.ship_vy16 * 45i64) / 100i64
+    g.ship_vx16 = if nvx > -2i64 && nvx < 2i64 { 0i64 } else { nvx }
+    g.ship_vy16 = if nvy > -2i64 && nvy < 2i64 { 0i64 } else { nvy }
+    g.brake_flash_ms = 180u64
+    true
 }
 
 priv fn spawn_burst(mut g: GameState, x16: i64, y16: i64, count: u64, big: bool) {
     for k in 0..count {
-        if g.sparks.len() >= 64u64 { break }
+        if g.sparks.len() >= 84u64 { break }
         let r = next_rand(mut g)
         let dir = r % 12u64
         let spd: i64 = if big { 6i64 + ((r >> 8u64) % 5u64).to_i64() } else { 4i64 + ((r >> 8u64) % 3u64).to_i64() }
-        let vx = (RAY_DX[dir] * spd) / 100i64
-        let vy = (RAY_DY[dir] * spd) / 170i64
+        let vx = (RAY_DX[dir] * spd) / 95i64
+        let vy = (RAY_DY[dir] * spd) / 165i64
         let tier: u8 = if (k & 1u64) == 0u64 { 6u8 } else { 4u8 }
-        let glyph: u8 = if (k % 3u64) == 0u64 { 3u8 } else if (k % 3u64) == 1u64 { 4u8 } else { 20u8 }
+        let glyph: u8 = if (k % 3u64) == 0u8 { 3u8 } else if (k % 3u64) == 1u8 { 4u8 } else { 20u8 }
         g.sparks.push(Spark {
             x16,
             y16,
             vx16: vx,
             vy16: vy,
-            ttl_ms: if big { 400u64 } else { 250u64 },
+            ttl_ms: if big { 420u64 } else { 260u64 },
             tier,
             glyph,
         })
     }
 }
 
-/// Fires one plasma bolt automatically from the ship nose with a moderate `+-2.25`-row aim cone.
-priv fn fire_auto_bolt(mut g: GameState) {
-    if g.bolts.len() >= 28u64 { return }
-    let bx = g.ship_x16 + 48i64
-    let by = g.ship_y16
-    let vx = 22i64 // 27.5 cells/sec at 20Hz fixed tick
-    let vy = 0i64
+/// Triggers the Space Nuke when fully charged (`nuke_ms >= NUKE_CHARGE_MS`).
+/// Destroys every live hazard (including multi-hit rocks & alien ships), cancels all pending
+/// arrival portals, launches a themed expanding shockwave, resets charge to empty, and grants
+/// brief breathing room. Does nothing and queues nothing when called before full charge.
+pub fn trigger_nuke(mut g: GameState) -> bool {
+    if g.paused || !(g.phase is .Playing) || g.nuke_ms < NUKE_CHARGE_MS {
+        return false
+    }
+    g.nuke_ms = 0u64
+    g.nuke_count += 1u64
+    g.nuke_wave_ms = NUKE_WAVE_MS
+    g.nuke_origin_x16 = g.ship_x16
+    g.nuke_origin_y16 = g.ship_y16
 
-    let best_dx = 999_999i64
-    let best_dy = 0i64
-    let found = false
+    let prog_gain = 0u64
     for i in 0..g.hazards.len() {
         let h = g.hazards[i]
-        let dx = h.x16 - bx
-        let dy = h.y16 - by
-        let abs_dy = if dy < 0i64 { -dy } else { dy }
-        if dx > 0i64 && dx < 62i64 * FX_SCALE && abs_dy <= AIM_CONE_Y16 && dx < best_dx {
-            best_dx = dx
-            best_dy = dy
-            found = true
+        let pts = hazard_points(h.kind)
+        g.score += pts
+        g.cleared += 1u64
+        prog_gain = std.num.min<u64>(80u64, prog_gain + 10u64)
+        spawn_burst(mut g, h.x16, h.y16, 10u64, true)
+        if g.pops.len() < 10u64 {
+            g.pops.push(ScorePop {
+                x: h.x16 / FX_SCALE,
+                y: h.y16 / FX_SCALE,
+                points: pts,
+                ttl_ms: 750u64,
+                bonus: true,
+            })
         }
     }
-    if found && best_dx > 0i64 {
-        let aim_vy = (best_dy * vx) / best_dx
-        vy = std.num.clamp<i64>(aim_vy, -5i64, 5i64)
+    g.hazards.clear()
+
+    for i in 0..g.portals.len() {
+        let pt = g.portals[i]
+        spawn_burst(mut g, pt.x16, pt.y16, 6u64, false)
     }
-    g.bolts.push(Bolt { x16: bx, y16: by, vx16: vx, vy16: vy })
+    g.portals.clear()
+
+    // Ring burst right around the ship + brief breathing room before next portal
+    spawn_burst(mut g, g.ship_x16, g.ship_y16, 14u64, true)
+    g.cleared_prog = std.num.min<u64>(REEF_GOAL, g.cleared_prog + prog_gain)
+    g.spawn_cd_ms = std.num.max<u64>(g.spawn_cd_ms, 1800u64)
+    true
 }
 
-priv fn spawn_hazard(mut g: GameState) {
-    if g.hazards.len() >= 18u64 { return }
+/// Fires one plasma bolt straight along the ship's current 32-step heading (no enemy snapping).
+priv fn fire_auto_bolt(mut g: GameState) {
+    if g.bolts.len() >= 36u64 { return }
+    let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
+    let dx = HEAD_DX[idx]
+    let dy = HEAD_DY[idx]
+    let vx = (dx * 110i64 * ASPECT_X) / 100_000i64
+    let vy = (dy * 110i64 * ASPECT_Y) / 100_000i64
+    let bx = g.ship_x16 + (dx * 32i64 * ASPECT_X) / 10_000i64
+    let by = g.ship_y16 + (dy * 24i64 * ASPECT_Y) / 10_000i64
+    let oct = ((idx + 2u64) / 4u64) % 8u64
+    let dir_glyph: u8 = match oct {
+        0 | 4 => 32u8, // │
+        2 | 6 => 9u8,  // ─
+        1 | 5 => 11u8, // ╱
+        _ => 12u8,     // ╲
+    }
+    g.bolts.push(Bolt { x16: bx, y16: by, vx16: vx, vy16: vy, dir_glyph })
+}
+
+/// Telegraphs a new threat arrival from varied omnidirectional edges at safe distance from ship.
+priv fn spawn_portal(mut g: GameState) {
+    if g.portals.len() >= 8u64 || g.hazards.len() + g.portals.len() >= 18u64 { return }
     let r = next_rand(mut g)
-    let roll = r % 10u64
-    let kind: HazardKind = if roll < 5u64 {
-        .RockSmall
-    } else if roll < 8u64 {
-        .RockLarge
-    } else {
-        .CrystalSpire
+    let seq = g.spawn_seq
+    g.spawn_seq += 1u64
+
+    // Balanced mix guaranteeing asteroids (small + large), debris, and alien ships regularly
+    let kind: HazardKind = match seq % 5u64 {
+        0 => .RockSmall,
+        1 => .Debris,
+        2 => .AlienShip,
+        3 => .RockLarge,
+        _ => if (r & 1u64) == 0u64 { .RockSmall } else { .Debris },
     }
-    let margin_y: u64 = if kind is .CrystalSpire { 3u64 } else { 2u64 }
-    let ph = g.play_h.to_u64()
-    let span_y = if ph > margin_y * 2u64 + 1u64 { ph - margin_y * 2u64 } else { 1u64 }
-    let y_cell = margin_y + ((r >> 8u64) % span_y)
-    let x16 = (g.play_w.to_i64() + 2i64) * FX_SCALE
-    let y16 = y_cell.to_i64() * FX_SCALE
-    let base_spd: i64 = match kind {
-        .RockSmall => 6i64 + ((r >> 16u64) % 3u64).to_i64(),
-        .RockLarge => 4i64 + ((r >> 16u64) % 3u64).to_i64(),
-        .CrystalSpire => 5i64 + ((r >> 16u64) % 2u64).to_i64(),
+
+    let pw = g.play_w.to_i64()
+    let ph = g.play_h.to_i64()
+    let margin_x = std.num.min<i64>(5i64, pw / 6i64)
+    let margin_y = std.num.min<i64>(3i64, ph / 5i64)
+    let span_x = std.num.max<i64>(1i64, pw - margin_x * 2i64)
+    let span_y = std.num.max<i64>(1i64, ph - margin_y * 2i64)
+
+    // Rotate through all 4 sides (Top, Right, Bottom, Left) + random offset so arrivals are omnidirectional
+    let side = (seq + (r >> 4u64)) % 4u64
+    let ax = 0i64
+    let ay = 0i64
+    for attempt in 0..2 {
+        let s_try = (side + (attempt * 2u64)) % 4u64
+        let frac_x = margin_x + (((r >> 8u64) % span_x.to_u64()).to_i64())
+        let frac_y = margin_y + (((r >> 16u64) % span_y.to_u64()).to_i64())
+        match s_try {
+            0 => { ax = frac_x; ay = margin_y },                 // Top (converges down)
+            1 => { ax = pw - margin_x - 1i64; ay = frac_y },     // Right (converges left)
+            2 => { ax = frac_x; ay = ph - margin_y - 1i64 },     // Bottom (converges up)
+            _ => { ax = margin_x; ay = frac_y },                 // Left (converges right)
+        }
+        let ddx = (ax * FX_SCALE - g.ship_x16) / ASPECT_X
+        let ddy = (ay * FX_SCALE - g.ship_y16) / ASPECT_Y
+        if ddx * ddx + ddy * ddy >= 100i64 { break }
     }
-    // Non-zero fixed-step vertical drift (`-2..+2` units per 50ms tick -> smooth diagonal motion!)
-    let vy: i64 = if kind is .CrystalSpire {
-        0i64
-    } else {
-        ((r >> 24u64) % 5u64).to_i64() - 2i64
+
+    let ax16 = ax * FX_SCALE
+    let ay16 = ay * FX_SCALE
+    // Aim toward ship/inner arena with gentle angular spread
+    let jitter_x = (((r >> 24u64) % 13u64).to_i64() - 6i64) * FX_SCALE
+    let jitter_y = (((r >> 28u64) % 7u64).to_i64() - 3i64) * FX_SCALE
+    let tx16 = std.num.clamp<i64>(g.ship_x16 + jitter_x, margin_x * FX_SCALE, (pw - margin_x) * FX_SCALE)
+    let ty16 = std.num.clamp<i64>(g.ship_y16 + jitter_y, margin_y * FX_SCALE, (ph - margin_y) * FX_SCALE)
+    let spd: i64 = match kind {
+        .RockSmall => 32i64 + ((r >> 32u64) % 10u64).to_i64(),
+        .RockLarge => 22i64 + ((r >> 32u64) % 8u64).to_i64(),
+        .Debris => 38i64 + ((r >> 32u64) % 12u64).to_i64(),
+        .AlienShip => 28i64 + ((r >> 32u64) % 6u64).to_i64(),
     }
-    let hp: u8 = match kind {
-        .RockSmall => 1u8,
-        .RockLarge => 3u8,
-        .CrystalSpire => 2u8,
-    }
-    g.hazards.push(Hazard {
+    let (vx, vy) = aim_velocity(ax16, ay16, tx16, ty16, spd)
+    g.portals.push(Portal {
         kind,
-        x16,
-        y16,
-        vx16: -base_spd,
+        x16: ax16,
+        y16: ay16,
+        vx16: vx,
         vy16: vy,
-        hp,
-        max_hp: hp,
-        hit_flash_ms: 0u64,
-        style_var: ((r >> 32u64) % 3u64).to_u8(),
+        ttl_ms: PORTAL_WARN_MS,
+        style_var: ((r >> 40u64) % 3u64).to_u8(),
     })
 }
 
-/// One fixed `SIM_STEP_MS` (50ms) physics tick for consistent velocity and smooth low-speed drift.
+/// One fixed `SIM_STEP_MS` (50ms) physics tick for consistent 360-degree arena motion.
 priv fn step_sim_tick(mut g: GameState) {
     let dt_ms = SIM_STEP_MS
-    // 1. Ship glide + damping
-    g.ship_x16 += g.ship_vx16
-    g.ship_y16 += g.ship_vy16
-    g.ship_vx16 = (g.ship_vx16 * 70i64) / 100i64
-    g.ship_vy16 = (g.ship_vy16 * 70i64) / 100i64
-    clamp_ship(mut g)
+    g.sim_ticks += 1u64
+
+    // 1. Ship drift, gentle space damping (every 2nd tick so single taps glide visibly), and wraparound
+    let max_x = std.num.max<i64>(FX_SCALE, g.play_w.to_i64() * FX_SCALE)
+    let max_y = std.num.max<i64>(FX_SCALE, g.play_h.to_i64() * FX_SCALE)
+    g.ship_x16 = wrap_coord(g.ship_x16 + g.ship_vx16, max_x)
+    g.ship_y16 = wrap_coord(g.ship_y16 + g.ship_vy16, max_y)
+    if (g.sim_ticks & 1u64) == 0u64 {
+        g.ship_vx16 = (g.ship_vx16 * 88i64) / 100i64
+        g.ship_vy16 = (g.ship_vy16 * 88i64) / 100i64
+    }
 
     if g.invuln_ms > dt_ms { g.invuln_ms -= dt_ms } else { g.invuln_ms = 0u64 }
+    if g.thrust_flash_ms > dt_ms { g.thrust_flash_ms -= dt_ms } else { g.thrust_flash_ms = 0u64 }
+    if g.brake_flash_ms > dt_ms { g.brake_flash_ms -= dt_ms } else { g.brake_flash_ms = 0u64 }
+    if g.nuke_wave_ms > dt_ms { g.nuke_wave_ms -= dt_ms } else { g.nuke_wave_ms = 0u64 }
 
-    // 2. Automatic rapid plasma fire
+    // 2. Continuous straight auto-fire along current heading
     if g.fire_cd_ms > dt_ms {
         g.fire_cd_ms -= dt_ms
     } else {
@@ -361,49 +591,70 @@ priv fn step_sim_tick(mut g: GameState) {
         g.fire_cd_ms = FIRE_INTERVAL_MS
     }
 
-    // 3. Spawn hazards after initial settle-in grace period
+    // 3. Telegraph countdown -> materialize arrivals at their exact portal points
+    let next_portals = Vec.with_capacity<Portal>(g.portals.len())
+    for i in 0..g.portals.len() {
+        let pt = g.portals[i]
+        if pt.ttl_ms > dt_ms {
+            next_portals.push(Portal { ttl_ms: pt.ttl_ms - dt_ms, ..pt })
+        } else {
+            let hp = hazard_hp(pt.kind)
+            g.hazards.push(Hazard {
+                kind: pt.kind,
+                x16: pt.x16,
+                y16: pt.y16,
+                vx16: pt.vx16,
+                vy16: pt.vy16,
+                hp,
+                max_hp: hp,
+                hit_flash_ms: 0u64,
+                style_var: pt.style_var,
+            })
+            spawn_burst(mut g, pt.x16, pt.y16, 5u64, false)
+        }
+    }
+    g.portals = move next_portals
+
+    // 4. Spawn new omnidirectional arrival portals
     if g.spawn_cd_ms > dt_ms {
         g.spawn_cd_ms -= dt_ms
     } else {
-        spawn_hazard(mut g)
-        let cadence = if g.elapsed_ms > 20_000u64 { 750u64 } else { 950u64 }
+        spawn_portal(mut g)
+        let cadence = if g.elapsed_ms > 24_000u64 { 950u64 } else { 1150u64 }
         g.spawn_cd_ms = cadence
     }
 
-    // 4. Move bolts
-    let max_bx = (g.play_w.to_i64() + 2i64) * FX_SCALE
-    let max_by = (g.play_h.to_i64() + 1i64) * FX_SCALE
+    // 5. Move bolts strictly along their own launch trajectories
+    let margin_b = 2i64 * FX_SCALE
     let next_bolts = Vec.with_capacity<Bolt>(g.bolts.len())
     for i in 0..g.bolts.len() {
         let b = g.bolts[i]
         let nx = b.x16 + b.vx16
         let ny = b.y16 + b.vy16
-        if nx < max_bx && ny >= 0i64 && ny < max_by {
+        if nx >= -margin_b && nx < max_x + margin_b && ny >= -margin_b && ny < max_y + margin_b {
             next_bolts.push(Bolt { x16: nx, y16: ny, ..b })
         }
     }
     g.bolts = move next_bolts
 
-    // 5. Move hazards with smooth low-velocity vertical drift & reef-wall bounce
-    let top_y = 2i64 * FX_SCALE
-    let bot_y = std.num.max<i64>(top_y, (g.play_h.to_i64() - 3i64) * FX_SCALE)
+    // 6. Move hazards; Alien Ships gently steer toward the player's arena position
     for i in 0..g.hazards.len() {
         let h = g.hazards[i]
-        let nx = h.x16 + h.vx16
-        let ny = h.y16 + h.vy16
+        let nvx = h.vx16
         let nvy = h.vy16
-        if ny < top_y {
-            ny = top_y
-            nvy = if nvy < 0i64 { -nvy } else { nvy }
-        } else if ny > bot_y {
-            ny = bot_y
-            nvy = if nvy > 0i64 { -nvy } else { nvy }
+        if (h.kind is .AlienShip) && (g.sim_ticks % 4u64) == 0u64 {
+            if g.ship_x16 > h.x16 + 16i64 { nvx = std.num.min<i64>(5i64, nvx + 1i64) }
+            else if g.ship_x16 < h.x16 - 16i64 { nvx = std.num.max<i64>(-5i64, nvx - 1i64) }
+            if g.ship_y16 > h.y16 + 16i64 { nvy = std.num.min<i64>(3i64, nvy + 1i64) }
+            else if g.ship_y16 < h.y16 - 16i64 { nvy = std.num.max<i64>(-3i64, nvy - 1i64) }
         }
+        let nx = h.x16 + nvx
+        let ny = h.y16 + nvy
         let flash = if h.hit_flash_ms > dt_ms { h.hit_flash_ms - dt_ms } else { 0u64 }
-        g.hazards[i] = Hazard { x16: nx, y16: ny, vy16: nvy, hit_flash_ms: flash, ..h }
+        g.hazards[i] = Hazard { x16: nx, y16: ny, vx16: nvx, vy16: nvy, hit_flash_ms: flash, ..h }
     }
 
-    // 6. Bolt-vs-Hazard collisions with center-line alignment bonus
+    // 7. Bolt-vs-Hazard collisions (generous hitboxes for easy, satisfying 360-degree aiming)
     let surviving_bolts = Vec.with_capacity<Bolt>(g.bolts.len())
     for bi in 0..g.bolts.len() {
         let b = g.bolts[bi]
@@ -414,35 +665,23 @@ priv fn step_sim_tick(mut g: GameState) {
             let (hx, hy) = hazard_half_extents(h.kind)
             let dx = if b.x16 >= h.x16 { b.x16 - h.x16 } else { h.x16 - b.x16 }
             let dy = if b.y16 >= h.y16 { b.y16 - h.y16 } else { h.y16 - b.y16 }
-            if dx <= hx + 20i64 && dy <= hy + 14i64 {
+            if dx <= hx + 24i64 && dy <= hy + 18i64 {
                 let rem_hp = if h.hp > 0u8 { h.hp - 1u8 } else { 0u8 }
-                g.hazards[hi] = Hazard { hp: rem_hp, hit_flash_ms: 140u64, ..h }
+                g.hazards[hi] = Hazard { hp: rem_hp, hit_flash_ms: 150u64, ..h }
                 hit = true
                 if rem_hp == 0u8 {
-                    let ship_dy = if g.ship_y16 >= h.y16 { g.ship_y16 - h.y16 } else { h.y16 - g.ship_y16 }
-                    let aligned = ship_dy <= ALIGN_BONUS_Y16
-                    let base_pts = hazard_points(h.kind)
-                    let bonus_pts: u64 = if aligned {
-                        g.direct_hits += 1u64
-                        g.streak = std.num.min<u64>(4u64, g.streak + 1u64)
-                        50u64 * g.streak
-                    } else {
-                        g.streak = 0u64
-                        0u64
-                    }
-                    let total_pts = base_pts + bonus_pts
-                    let prog_add: u64 = if aligned { 24u64 } else { 15u64 }
-                    g.score += total_pts
+                    let pts = hazard_points(h.kind)
+                    g.score += pts
                     g.cleared += 1u64
-                    g.cleared_prog = std.num.min<u64>(REEF_GOAL, g.cleared_prog + prog_add)
-                    spawn_burst(mut g, h.x16, h.y16, if aligned { 12u64 } else { 9u64 }, true)
+                    g.cleared_prog = std.num.min<u64>(REEF_GOAL, g.cleared_prog + 16u64)
+                    spawn_burst(mut g, h.x16, h.y16, 10u64, true)
                     if g.pops.len() < 10u64 {
                         g.pops.push(ScorePop {
                             x: h.x16 / FX_SCALE,
                             y: h.y16 / FX_SCALE,
-                            points: total_pts,
+                            points: pts,
                             ttl_ms: 700u64,
-                            bonus: aligned,
+                            bonus: h.kind is .AlienShip || h.kind is .RockLarge,
                         })
                     }
                 } else {
@@ -457,18 +696,21 @@ priv fn step_sim_tick(mut g: GameState) {
     }
     g.bolts = move surviving_bolts
 
-    // 7. Ship-vs-Hazard collisions (fair fuselage hitbox + 1.8s shield cooldown)
+    // 8. Ship-vs-Hazard collisions (portals NEVER damage; fair hitbox + 1.8s shield cooldown)
+    let off_m = 5i64 * FX_SCALE
     let surviving_hazards = Vec.with_capacity<Hazard>(g.hazards.len())
     for hi in 0..g.hazards.len() {
         let h = g.hazards[hi]
-        if h.hp == 0u8 || h.x16 < -6i64 * FX_SCALE { continue }
+        if h.hp == 0u8 { continue }
+        if !(h.kind is .AlienShip) && (h.x16 < -off_m || h.x16 > max_x + off_m || h.y16 < -off_m || h.y16 > max_y + off_m) {
+            continue
+        }
         let (hx, hy) = hazard_half_extents(h.kind)
         let dx = if g.ship_x16 >= h.x16 { g.ship_x16 - h.x16 } else { h.x16 - g.ship_x16 }
         let dy = if g.ship_y16 >= h.y16 { g.ship_y16 - h.y16 } else { h.y16 - g.ship_y16 }
-        if dx <= hx + 20i64 && dy <= hy + 8i64 {
+        if dx <= hx + 16i64 && dy <= hy + 10i64 {
             spawn_burst(mut g, h.x16, h.y16, 12u64, true)
             if g.invuln_ms == 0u64 {
-                g.streak = 0u64
                 if g.shields > 0u8 { g.shields -= 1u8 }
                 g.invuln_ms = SHIELD_COOLDOWN_MS
                 if g.shields == 0u8 {
@@ -481,7 +723,7 @@ priv fn step_sim_tick(mut g: GameState) {
     }
     g.hazards = move surviving_hazards
 
-    // 8. Update sparks & floating score popups
+    // 9. Update sparks & floating score popups
     let next_sparks = Vec.with_capacity<Spark>(g.sparks.len())
     for i in 0..g.sparks.len() {
         let sp = g.sparks[i]
@@ -507,10 +749,10 @@ priv fn step_sim_tick(mut g: GameState) {
     g.pops = move next_pops
 }
 
-/// Advances Shard Run simulation using a bounded fixed-step accumulator (`50ms` steps).
-/// Freezes cleanly on undersized terminals (`vw < MIN_TERM_COLS || vh < MIN_TERM_ROWS`)
-/// without clamping away player position, never double-advances at identical `now_ns`,
-/// and avoids giant catch-up after pause or stall.
+/// Advances Shard Run arena simulation using a bounded fixed-step accumulator (`50ms` steps).
+/// Advances the Space Nuke charge to full at exactly `10_000ms` of active play, freezes cleanly
+/// on pause / undersized terminal / game end without losing ship coordinates, and guards against
+/// repeat-render double-stepping at identical `now_ns`.
 pub fn step_game(mut g: GameState, now_ns: u64, vw: u16, vh: u16) {
     let too_small = vw < MIN_TERM_COLS || vh < MIN_TERM_ROWS
     if !too_small {
@@ -518,26 +760,40 @@ pub fn step_game(mut g: GameState, now_ns: u64, vw: u16, vh: u16) {
         if pw != g.play_w || ph != g.play_h {
             g.play_w = pw
             g.play_h = ph
-            clamp_ship(mut g)
+            let max_x = std.num.max<i64>(FX_SCALE, pw.to_i64() * FX_SCALE)
+            let max_y = std.num.max<i64>(FX_SCALE, ph.to_i64() * FX_SCALE)
+            g.ship_x16 = wrap_coord(g.ship_x16, max_x)
+            g.ship_y16 = wrap_coord(g.ship_y16, max_y)
         }
     }
     if now_ns <= g.last_ns { return }
-    let raw_ms = (now_ns - g.last_ns) / 1_000_000u64
-    g.last_ns = now_ns
     if g.paused || too_small || !(g.phase is .Playing) {
+        g.last_ns = now_ns
         return
     }
-    let dt_ms = std.num.min<u64>(raw_ms, MAX_DT_MS)
-    if dt_ms == 0u64 { return }
+    let delta_ns = now_ns - g.last_ns
+    let raw_ms = delta_ns / 1_000_000u64
+    if raw_ms == 0u64 { return }
+    // Preserve sub-millisecond remainder on normal frames so rapid key input never loses nuke time;
+    // discard excess time past MAX_DT_MS on stalls to prevent giant catch-up.
+    let dt_ms = if raw_ms > MAX_DT_MS {
+        g.last_ns = now_ns
+        MAX_DT_MS
+    } else {
+        g.last_ns += raw_ms * 1_000_000u64
+        raw_ms
+    }
     g.elapsed_ms += dt_ms
+    g.nuke_ms = std.num.min<u64>(NUKE_CHARGE_MS, g.nuke_ms + dt_ms)
+
     g.sim_accum_ms = std.num.min<u64>(g.sim_accum_ms + dt_ms, SIM_STEP_MS * 3u64)
     while g.sim_accum_ms >= SIM_STEP_MS && (g.phase is .Playing) {
         step_sim_tick(mut g)
         g.sim_accum_ms -= SIM_STEP_MS
     }
 
-    // Passive reef clearance derived from continuous `elapsed_ms` (tuned with kill prog_add for ~25-45s runs)
-    let passive_total = (g.elapsed_ms * REEF_GOAL) / 60_000u64
+    // Comfortable arena pacing (~35-50s active play, enough time for multiple 10s nukes)
+    let passive_total = (g.elapsed_ms * REEF_GOAL) / 70_000u64
     g.progress = std.num.max<u64>(g.progress, std.num.min<u64>(REEF_GOAL, g.cleared_prog + passive_total))
     if (g.phase is .Playing) && g.progress >= REEF_GOAL {
         g.phase = .Victory
@@ -545,7 +801,7 @@ pub fn step_game(mut g: GameState, now_ns: u64, vw: u16, vh: u16) {
 }
 
 // ============================================================================
-// Playfield Rasterizer (Single-cell-safe multi-tier art via run-coalesced v.rich)
+// Arena Rasterizer (Single-cell-safe multi-tier art via run-coalesced v.rich)
 // ============================================================================
 
 @derive(Copy)
@@ -554,45 +810,51 @@ priv struct GCell {
     tier: u8 = 0u8, // 0=bg, 1=faint, 2=quiet, 3=sec/mid, 4=accent, 5=title/bright, 6=warn/glint
 }
 
-priv const G_GLYPHS: [str; 38] = [
+priv const G_GLYPHS: [str; 44] = [
     " ", // 0
-    "·", // 1 distant star / spark
+    "·", // 1 distant star / spark / sight pip
     "∙", // 2 mid star
     "✦", // 3 bright star / plasma head / spark
     "+", // 4 star glint / plus
-    "░", // 5 light shade (planet / rock)
-    "▒", // 6 mid shade (planet / rock)
-    "▓", // 7 dense shade (rock / planet)
+    "░", // 5 light shade
+    "▒", // 6 mid shade
+    "▓", // 7 dense shade
     "█", // 8 solid hull / rock core
-    "─", // 9 ring / horizon
-    "═", // 10 bolt trail / wing / ring
-    "╱", // 11 ship wing / planet ring / rock facet
-    "╲", // 12 ship wing / planet ring / rock facet
-    "╗", // 13 ship upper wingtip
-    "╝", // 14 ship lower wingtip
-    "▶", // 15 ship nose
-    "≈", // 16 engine exhaust bright
-    "~", // 17 engine exhaust soft
-    "(", // 18 ship / rock edge
-    ")", // 19 shield arc / rock edge
+    "─", // 9 horizontal bar / bolt / ring
+    "═", // 10 double wing / ring
+    "╱", // 11 diagonal /
+    "╲", // 12 diagonal \
+    "╗", // 13 wing corner
+    "╝", // 14 wing corner
+    "▶", // 15 nose right
+    "≈", // 16 exhaust bright
+    "~", // 17 exhaust soft
+    "(", // 18 bat / shield left
+    ")", // 19 bat / shield right
     "•", // 20 bat eye / spark
     "/", // 21 bat wing
     "\\", // 22 bat wing
-    "▼", // 23 fang / blood bolt / crystal bottom
-    "▲", // 24 crystal top / fang
-    "╭", // 25 rock corner
-    "╮", // 26 rock corner
-    "╰", // 27 rock corner
-    "╯", // 28 rock corner
-    "▐", // 29 rock/spire left edge
-    "▌", // 30 rock/spire right edge
-    "◆", // 31 crystal core
-    "║", // 32 crystal shaft
-    "▽", // 33 blood crystal core
-    "▁", // 34 horizon low
-    "▂", // 35 horizon mid
-    "▃", // 36 horizon high
-    "·", // 37 reserved
+    "▼", // 23 nose down / fang / blood bolt
+    "▲", // 24 nose up / fang / alien top
+    "╭", // 25 corner TL
+    "╮", // 26 corner TR
+    "╰", // 27 corner BL
+    "╯", // 28 corner BR
+    "▐", // 29 rock left edge
+    "▌", // 30 rock right edge
+    "◈", // 31 alien core / portal pulse
+    "│", // 32 vertical bolt
+    "▽", // 33 blood alien core
+    "◀", // 34 nose left
+    "╔", // 35 wing corner TL
+    "╚", // 36 wing corner BL
+    "◄", // 37 alien wing left
+    "►", // 38 alien wing right
+    "┴", // 39 alien thruster
+    "┼", // 40 debris cross
+    "╫", // 41 debris girder
+    "◌", // 42 portal outer pulse
+    "◎", // 43 portal inner / nuke ring
 ]
 
 priv fn gput(mut buf: Vec<GCell>, w: u64, h: u64, x: i64, y: i64, glyph: u8, tier: u8) {
@@ -603,61 +865,55 @@ priv fn gput(mut buf: Vec<GCell>, w: u64, h: u64, x: i64, y: i64, glyph: u8, tie
     buf[yu * w + xu] = GCell { glyph, tier }
 }
 
-priv fn gput_if_empty(mut buf: Vec<GCell>, w: u64, h: u64, x: i64, y: i64, glyph: u8, tier: u8) {
-    if x < 0i64 || y < 0i64 { return }
-    let xu = x.to_u64()
-    let yu = y.to_u64()
-    if xu >= w || yu >= h { return }
-    let idx = yu * w + xu
-    if buf[idx].glyph == 0u8 {
-        buf[idx] = GCell { glyph, tier }
-    }
-}
-
-priv fn paint_backdrop(mut buf: Vec<GCell>, w: u64, h: u64, seed: u64, elapsed_ms: u64, blood_red: bool) {
-    // 1. 3-layer scrolling parallax stars (kept restrained so ship & hazards pop)
+priv fn paint_backdrop(mut buf: Vec<GCell>, w: u64, h: u64, g: GameState, blood_red: bool) {
+    // 1. Omnidirectional 3-layer deep-space starfield with subtle camera parallax tied to ship position
     let count = std.num.clamp<u64>((w * h) / 30u64, 24u64, 130u64)
+    let sx = g.ship_x16 / FX_SCALE
+    let sy = g.ship_y16 / FX_SCALE
+    let twinkle_tick = g.elapsed_ms / 420u64
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
     for i in 0..count {
-        let hs = splitmix64(seed ^ 0x7711_8822_9933_AA44u64 ^ (i.wrapping_mul(0x517C_C1B7_2722_0A95u64)))
+        let hs = splitmix64(g.seed ^ 0x7711_8822_9933_AA44u64 ^ (i.wrapping_mul(0x517C_C1B7_2722_0A95u64)))
         let layer = hs % 3u64
-        let speed_div = match layer { 0 => 220u64, 1 => 110u64, _ => 55u64 }
-        let x0 = (hs >> 4u64) % w
-        let y = (hs >> 16u64) % h
-        let scroll = (elapsed_ms / speed_div) % w
-        let x = (x0 + w - scroll) % w
+        let parallax_div: i64 = match layer { 0 => 8i64, 1 => 4i64, _ => 2i64 }
+        let x0 = ((hs >> 4u64) % w).to_i64()
+        let y0 = ((hs >> 16u64) % h).to_i64()
+        let x = wrap_coord(x0 - sx / parallax_div, wi).to_u64()
+        let y = wrap_coord(y0 - sy / parallax_div, hi).to_u64()
+        let tw = ((hs >> 28u64) + twinkle_tick) % 9u64 == 0u64
         let (gl, tier): (u8, u8) = match layer {
             0 => (1u8, 1u8),
-            1 => (2u8, 2u8),
+            1 => (if tw { 3u8 } else { 2u8 }, if tw { 2u8 } else { 1u8 }),
             _ => (if (hs & 8u64) == 0u64 { 3u8 } else { 4u8 }, if blood_red && (hs & 16u64) == 0u64 { 6u8 } else { 2u8 }),
         }
         buf[y * w + x] = GCell { glyph: gl, tier }
     }
 
-    // 2. Curved shaded ringed planet (or crimson Blood Moon in Blood Red) in upper-right sky
-    if w >= 48u64 && h >= 14u64 {
-        let px = ((w * 76u64) / 100u64).to_i64()
-        let py = std.num.max<i64>(3i64, ((h * 24u64) / 100u64).to_i64())
+    // 2. Subtle atmospheric ringed planet (or crimson Blood Moon) in upper-right quadrant
+    if w >= 54u64 && h >= 16u64 {
+        let px = ((w * 79u64) / 100u64).to_i64()
+        let py = std.num.max<i64>(3i64, ((h * 22u64) / 100u64).to_i64())
         let rad_y: i64 = if h >= 28u64 { 4i64 } else { 2i64 }
         let rad_x = rad_y * 2i64 + 1i64
         let planet_rim: u8 = if blood_red { 4u8 } else { 3u8 }
         let planet_mid: u8 = if blood_red { 3u8 } else { 2u8 }
         let ring_reach = rad_x + 4i64
 
-        // Back ring limb (upper-right arc tucked cleanly behind the planet before painting disc)
         if !blood_red {
             let back_y = py - 1i64
             for dx in (rad_x - 2i64)..=(ring_reach + 1i64) {
                 let gl: u8 = if dx == ring_reach + 1i64 { 26u8 } else { 9u8 }
-                gput(mut buf, w, h, px + dx, back_y, gl, 2u8)
+                gput(mut buf, w, h, px + dx, back_y, gl, 1u8)
             }
-            gput(mut buf, w, h, px + ring_reach + 1i64, py, 28u8, 2u8)
-            gput(mut buf, w, h, px - ring_reach, py, 25u8, 2u8)
+            gput(mut buf, w, h, px + ring_reach + 1i64, py, 28u8, 1u8)
+            gput(mut buf, w, h, px - ring_reach, py, 25u8, 1u8)
             for dx in -(ring_reach - 1i64)..=-(rad_x - 1i64) {
-                gput(mut buf, w, h, px + dx, py, 9u8, 2u8)
+                gput(mut buf, w, h, px + dx, py, 9u8, 1u8)
             }
         }
 
-        // Curved spherical terminator: light from upper-left (`nx + ny`), smooth rounded poles
         let denom_y = rad_y * 10i64 + 4i64
         let denom_x = rad_x * 10i64 + 4i64
         for dy in -rad_y..=rad_y {
@@ -669,7 +925,7 @@ priv fn paint_backdrop(mut buf: Vec<GCell>, w: u64, h: u64, seed: u64, elapsed_m
                     let lit = -(nx * 7i64 + ny * 4i64) / 10i64
                     let is_limb = d2 >= 6800i64 && lit > 28i64
                     let (gl, t): (u8, u8) = if is_limb {
-                        (7u8, if blood_red { 4u8 } else { 5u8 })
+                        (7u8, if blood_red { 4u8 } else { 3u8 })
                     } else if lit > 28i64 {
                         (7u8, planet_rim)
                     } else if lit > -22i64 {
@@ -682,7 +938,6 @@ priv fn paint_backdrop(mut buf: Vec<GCell>, w: u64, h: u64, seed: u64, elapsed_m
             }
         }
 
-        // Coherent front ring sweeping smoothly across the lower equator and curving up on right
         if !blood_red {
             let fy = py + 1i64
             let split_x = rad_x - 1i64
@@ -690,34 +945,85 @@ priv fn paint_backdrop(mut buf: Vec<GCell>, w: u64, h: u64, seed: u64, elapsed_m
                 let ry = if dx > split_x { py } else { fy }
                 let gl: u8 = if dx == -ring_reach {
                     27u8
-                } else if dx == split_x {
-                    11u8
-                } else if dx == ring_reach {
+                } else if dx == split_x || dx == ring_reach {
                     11u8
                 } else if dx >= -(rad_x - 2i64) && dx <= rad_x - 2i64 {
                     10u8
                 } else {
                     9u8
                 }
-                let rt: u8 = if dx >= -(rad_x - 2i64) && dx <= rad_x - 2i64 { 3u8 } else { 2u8 }
+                let rt: u8 = if dx >= -(rad_x - 2i64) && dx <= rad_x - 2i64 { 2u8 } else { 1u8 }
                 gput(mut buf, w, h, px + dx, ry, gl, rt)
             }
         }
     }
+}
 
-    // 3. Subtle distant reef horizon along the bottom row
-    let h_scroll = elapsed_ms / 180u64
-    let bot = h - 1u64
-    for x in 0..w {
-        let wave = (x + h_scroll) % 12u64
-        let gl: u8 = if wave == 3u64 || wave == 4u64 { 35u8 }
-        else if wave == 9u64 { 36u8 }
-        else { 34u8 }
-        gput_if_empty(mut buf, w, h, x.to_i64(), bot.to_i64(), gl, 1u8)
+/// Paints a conspicuous pulsing arrival marker at the exact point where a threat will materialize.
+priv fn paint_portal(mut buf: Vec<GCell>, w: u64, h: u64, pt: Portal, elapsed_ms: u64) {
+    let cx = pt.x16 / FX_SCALE
+    let cy = pt.y16 / FX_SCALE
+    let pulse = ((elapsed_ms / 110u64) % 2u64) == 0u64
+    let ring_t: u8 = if pulse { 6u8 } else { 4u8 }
+    let core_t: u8 = if pulse { 5u8 } else { 6u8 }
+    let imminent = pt.ttl_ms <= 420u64
+
+    if imminent {
+        gput(mut buf, w, h, cx - 1i64, cy - 1i64, 25u8, ring_t)
+        gput(mut buf, w, h, cx, cy - 1i64, 24u8, ring_t)
+        gput(mut buf, w, h, cx + 1i64, cy - 1i64, 26u8, ring_t)
+        gput(mut buf, w, h, cx - 1i64, cy, 37u8, ring_t)
+        gput(mut buf, w, h, cx, cy, 31u8, core_t)
+        gput(mut buf, w, h, cx + 1i64, cy, 38u8, ring_t)
+        gput(mut buf, w, h, cx - 1i64, cy + 1i64, 27u8, ring_t)
+        gput(mut buf, w, h, cx, cy + 1i64, 23u8, ring_t)
+        gput(mut buf, w, h, cx + 1i64, cy + 1i64, 28u8, ring_t)
+    } else {
+        let core_gl: u8 = if pulse { 43u8 } else { 42u8 }
+        gput(mut buf, w, h, cx - 2i64, cy - 1i64, 25u8, ring_t)
+        gput(mut buf, w, h, cx + 2i64, cy - 1i64, 26u8, ring_t)
+        gput(mut buf, w, h, cx - 1i64, cy, 4u8, ring_t)
+        gput(mut buf, w, h, cx, cy, core_gl, core_t)
+        gput(mut buf, w, h, cx + 1i64, cy, 4u8, ring_t)
+        gput(mut buf, w, h, cx - 2i64, cy + 1i64, 27u8, ring_t)
+        gput(mut buf, w, h, cx + 2i64, cy + 1i64, 28u8, ring_t)
     }
 }
 
-priv fn paint_hazard(mut buf: Vec<GCell>, w: u64, h: u64, hz: Hazard, blood_red: bool) {
+/// Paints the themed expanding Space Nuke shockwave across the arena.
+priv fn paint_nuke_wave(mut buf: Vec<GCell>, w: u64, h: u64, g: GameState) {
+    if g.nuke_wave_ms == 0u64 { return }
+    let elapsed = NUKE_WAVE_MS - g.nuke_wave_ms
+    let ox = g.nuke_origin_x16 / FX_SCALE
+    let oy = g.nuke_origin_y16 / FX_SCALE
+    let max_r = std.num.max<i64>(w.to_i64() / 2i64, h.to_i64()) + 6i64
+    let cur_r = std.num.max<i64>(2i64, (elapsed.to_i64() * max_r) / NUKE_WAVE_MS.to_i64())
+    let r_outer = cur_r
+    let r_inner = std.num.max<i64>(0i64, cur_r - 3i64)
+    let r_out2 = r_outer * r_outer * 100i64
+    let r_in2 = r_inner * r_inner * 100i64
+    let r_mid2 = (r_outer - 1i64) * (r_outer - 1i64) * 100i64
+
+    for y in 0..h.to_i64() {
+        let dy = (y - oy) * 10i64
+        let dy2 = dy * dy
+        if dy2 > r_out2 + 200i64 { continue }
+        for x in 0..w.to_i64() {
+            let dx = ((x - ox) * 10i64) / 2i64
+            let d2 = dx * dx + dy2
+            if d2 <= r_out2 && d2 >= r_in2 {
+                if d2 >= r_mid2 {
+                    let gl: u8 = if ((x + y) & 1i64) == 0i64 { 3u8 } else { 43u8 }
+                    gput(mut buf, w, h, x, y, gl, 6u8)
+                } else {
+                    gput(mut buf, w, h, x, y, 5u8, 4u8)
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_hazard(mut buf: Vec<GCell>, w: u64, h: u64, hz: Hazard, elapsed_ms: u64, blood_red: bool) {
     let cx = hz.x16 / FX_SCALE
     let cy = hz.y16 / FX_SCALE
     let flash = hz.hit_flash_ms > 0u64
@@ -757,132 +1063,303 @@ priv fn paint_hazard(mut buf: Vec<GCell>, w: u64, h: u64, hz: Hazard, blood_red:
                 gput(mut buf, w, h, cx - 1i64, cy - 1i64, 8u8, edge_t)
                 gput(mut buf, w, h, cx, cy - 1i64, 7u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy - 1i64, 26u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 3i64, cy, 29u8, edge_t)
                 gput(mut buf, w, h, cx - 2i64, cy, 8u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy, 7u8, core_t)
                 gput(mut buf, w, h, cx, cy, 6u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy, 5u8, shadow_t)
                 gput(mut buf, w, h, cx + 2i64, cy, 30u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 2i64, cy + 1i64, 27u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy + 1i64, 7u8, core_t)
                 gput(mut buf, w, h, cx, cy + 1i64, 5u8, shadow_t)
                 gput(mut buf, w, h, cx + 1i64, cy + 1i64, 28u8, shadow_t)
             } else if v == 1u8 {
-                // Sheared diagonal meteor boulder
                 gput(mut buf, w, h, cx - 1i64, cy - 1i64, 11u8, edge_t)
                 gput(mut buf, w, h, cx, cy - 1i64, 8u8, edge_t)
                 gput(mut buf, w, h, cx + 1i64, cy - 1i64, 7u8, core_t)
                 gput(mut buf, w, h, cx + 2i64, cy - 1i64, 26u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 3i64, cy, 11u8, edge_t)
                 gput(mut buf, w, h, cx - 2i64, cy, 8u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy, 5u8, core_t)
                 gput(mut buf, w, h, cx, cy, 7u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy, 6u8, shadow_t)
                 gput(mut buf, w, h, cx + 2i64, cy, 11u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 2i64, cy + 1i64, 27u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy + 1i64, 6u8, core_t)
                 gput(mut buf, w, h, cx, cy + 1i64, 7u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy + 1i64, 11u8, shadow_t)
             } else {
-                // Pitted asymmetric iron rock
                 gput(mut buf, w, h, cx - 2i64, cy - 1i64, 25u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy - 1i64, 7u8, edge_t)
                 gput(mut buf, w, h, cx, cy - 1i64, 8u8, edge_t)
                 gput(mut buf, w, h, cx + 1i64, cy - 1i64, 7u8, core_t)
                 gput(mut buf, w, h, cx + 2i64, cy - 1i64, 12u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 3i64, cy, 29u8, edge_t)
                 gput(mut buf, w, h, cx - 2i64, cy, 8u8, edge_t)
                 gput(mut buf, w, h, cx - 1i64, cy, 5u8, shadow_t)
                 gput(mut buf, w, h, cx, cy, 7u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy, 6u8, shadow_t)
                 gput(mut buf, w, h, cx + 2i64, cy, 30u8, shadow_t)
-
                 gput(mut buf, w, h, cx - 1i64, cy + 1i64, 27u8, edge_t)
                 gput(mut buf, w, h, cx, cy + 1i64, 6u8, core_t)
                 gput(mut buf, w, h, cx + 1i64, cy + 1i64, 28u8, shadow_t)
             }
         },
-        .CrystalSpire => {
-            let spire_c: u8 = if flash { 6u8 } else if blood_red { 4u8 } else { 3u8 }
-            let core_g: u8 = if blood_red { 33u8 } else { 31u8 }
-            let tip_t: u8 = if flash { 5u8 } else { 6u8 }
-            gput(mut buf, w, h, cx, cy - 2i64, if blood_red { 23u8 } else { 24u8 }, tip_t)
-            gput(mut buf, w, h, cx - 1i64, cy - 1i64, 29u8, spire_c)
-            gput(mut buf, w, h, cx, cy - 1i64, core_g, edge_t)
-            gput(mut buf, w, h, cx + 1i64, cy - 1i64, 30u8, spire_c)
-            gput(mut buf, w, h, cx - 1i64, cy, 29u8, spire_c)
-            gput(mut buf, w, h, cx, cy, 32u8, spire_c)
-            gput(mut buf, w, h, cx + 1i64, cy, 30u8, spire_c)
-            gput(mut buf, w, h, cx - 1i64, cy + 1i64, 29u8, spire_c)
-            gput(mut buf, w, h, cx, cy + 1i64, core_g, edge_t)
-            gput(mut buf, w, h, cx + 1i64, cy + 1i64, 30u8, spire_c)
-            gput(mut buf, w, h, cx, cy + 2i64, if blood_red { 24u8 } else { 23u8 }, tip_t)
+        .Debris => {
+            // Tumbling metallic wreckage distinct from rocks & alien ships
+            let spin = ((elapsed_ms / 180u64) + hz.style_var.to_u64()) % 3u64
+            let metal_t: u8 = if flash { 6u8 } else { 3u8 }
+            let glint_t: u8 = if flash { 5u8 } else { 6u8 }
+            if spin == 0u64 {
+                gput(mut buf, w, h, cx - 1i64, cy - 1i64, 11u8, metal_t)
+                gput(mut buf, w, h, cx, cy - 1i64, 10u8, edge_t)
+                gput(mut buf, w, h, cx + 1i64, cy - 1i64, 26u8, metal_t)
+                gput(mut buf, w, h, cx - 1i64, cy, 27u8, metal_t)
+                gput(mut buf, w, h, cx, cy, 40u8, glint_t)
+                gput(mut buf, w, h, cx + 1i64, cy, 11u8, shadow_t)
+            } else if spin == 1u64 {
+                gput(mut buf, w, h, cx - 1i64, cy - 1i64, 12u8, metal_t)
+                gput(mut buf, w, h, cx, cy - 1i64, 41u8, glint_t)
+                gput(mut buf, w, h, cx + 1i64, cy - 1i64, 9u8, edge_t)
+                gput(mut buf, w, h, cx - 1i64, cy, 9u8, shadow_t)
+                gput(mut buf, w, h, cx, cy, 40u8, edge_t)
+                gput(mut buf, w, h, cx + 1i64, cy, 12u8, metal_t)
+            } else {
+                gput(mut buf, w, h, cx - 1i64, cy - 1i64, 25u8, edge_t)
+                gput(mut buf, w, h, cx, cy - 1i64, 9u8, metal_t)
+                gput(mut buf, w, h, cx + 1i64, cy - 1i64, 12u8, glint_t)
+                gput(mut buf, w, h, cx - 1i64, cy, 11u8, metal_t)
+                gput(mut buf, w, h, cx, cy, 41u8, edge_t)
+                gput(mut buf, w, h, cx + 1i64, cy, 28u8, shadow_t)
+            }
+        },
+        .AlienShip => {
+            // Distinctive alien saucer / gothic wraith craft
+            let hull_t: u8 = if flash { 6u8 } else if blood_red { 4u8 } else { 3u8 }
+            let core_t2: u8 = if flash { 5u8 } else { 6u8 }
+            let wing_t: u8 = if flash { 5u8 } else { 4u8 }
+            gput(mut buf, w, h, cx - 1i64, cy - 1i64, 25u8, hull_t)
+            gput(mut buf, w, h, cx, cy - 1i64, if blood_red { 23u8 } else { 24u8 }, core_t2)
+            gput(mut buf, w, h, cx + 1i64, cy - 1i64, 26u8, hull_t)
+
+            gput(mut buf, w, h, cx - 2i64, cy, 37u8, wing_t)
+            gput(mut buf, w, h, cx - 1i64, cy, if blood_red { 20u8 } else { 31u8 }, core_t2)
+            gput(mut buf, w, h, cx, cy, 8u8, edge_t)
+            gput(mut buf, w, h, cx + 1i64, cy, if blood_red { 20u8 } else { 31u8 }, core_t2)
+            gput(mut buf, w, h, cx + 2i64, cy, 38u8, wing_t)
+
+            gput(mut buf, w, h, cx - 1i64, cy + 1i64, 27u8, hull_t)
+            gput(mut buf, w, h, cx, cy + 1i64, if blood_red { 33u8 } else { 39u8 }, wing_t)
+            gput(mut buf, w, h, cx + 1i64, cy + 1i64, 28u8, hull_t)
         },
     }
 }
 
+/// Paints the rotated multi-cell ship (all 8 visual octants + exact 32-step nose sight pip + rear exhaust).
 priv fn paint_ship(mut buf: Vec<GCell>, w: u64, h: u64, g: GameState, blood_red: bool) {
     let sx = g.ship_x16 / FX_SCALE
     let sy = g.ship_y16 / FX_SCALE
+    let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
+    let oct = ((idx + 2u64) / 4u64) % 8u64
     let shield_blink = g.invuln_ms > 0u64 && ((g.invuln_ms / 110u64) % 2u64) == 0u64
-    let exhaust_phase = (g.elapsed_ms / 90u64) % 3u64
-    let ex1: u8 = if exhaust_phase == 0u64 { 16u8 } else { 17u8 }
-    let ex2: u8 = if exhaust_phase == 2u64 { 1u8 } else { 17u8 }
+    let thrusting = g.thrust_flash_ms > 0u64
+    let ex_phase = (g.elapsed_ms / 90u64) % 2u64
+    let ex_gl: u8 = if thrusting { if ex_phase == 0u64 { 3u8 } else { 16u8 } } else if ex_phase == 0u64 { 16u8 } else { 17u8 }
+    let ex_t: u8 = if thrusting { 6u8 } else if blood_red { 4u8 } else { 3u8 }
 
-    // Clear an immediate dark halo around the ship so background stars never muddy its silhouette.
+    // Clear an immediate dark halo around the ship so background stars never muddy its silhouette
     for dy in -2i64..=2i64 {
-        for dx in -4i64..=3i64 {
+        for dx in -3i64..=3i64 {
             gput(mut buf, w, h, sx + dx, sy + dy, 0u8, 0u8)
         }
     }
 
+    // Subtle exact 32-step nose aiming pip ahead of the ship so fine sub-octant headings read cleanly
+    let pip_x = sx + (HEAD_DX[idx] * 40i64) / 10_000i64
+    let pip_y = sy + (HEAD_DY[idx] * 24i64) / 10_000i64
+    if pip_x != sx || pip_y != sy {
+        gput(mut buf, w, h, pip_x, pip_y, 1u8, 6u8)
+    }
+
+    // Animated rear exhaust directly opposite current heading
+    let ex_x = sx - (HEAD_DX[idx] * 32i64) / 10_000i64
+    let ex_y = sy - (HEAD_DY[idx] * 20i64) / 10_000i64
+    if ex_x != sx || ex_y != sy {
+        gput(mut buf, w, h, ex_x, ex_y, ex_gl, ex_t)
+    }
+
+    let wing_t: u8 = if shield_blink { 6u8 } else { 4u8 }
+    let hull_t: u8 = if shield_blink { 6u8 } else { 5u8 }
+    let nose_t: u8 = if blood_red { 4u8 } else { 6u8 }
+
     if blood_red {
-        // Vampire bat-winged ship with glowing candle-yellow eyes and fangs!
-        let wing_t: u8 = if shield_blink { 5u8 } else { 4u8 }
-        gput(mut buf, w, h, sx - 1i64, sy - 1i64, 21u8, wing_t)
-        gput(mut buf, w, h, sx, sy - 1i64, 22u8, wing_t)
-        gput(mut buf, w, h, sx + 1i64, sy - 1i64, 23u8, 5u8)
-
-        gput(mut buf, w, h, sx - 3i64, sy, ex2, 1u8)
-        gput(mut buf, w, h, sx - 2i64, sy, ex1, 4u8)
-        gput(mut buf, w, h, sx - 1i64, sy, 18u8, wing_t)
-        gput(mut buf, w, h, sx, sy, 20u8, 6u8)
-        gput(mut buf, w, h, sx + 1i64, sy, 20u8, 6u8)
-        gput(mut buf, w, h, sx + 2i64, sy, 15u8, 4u8)
-
-        gput(mut buf, w, h, sx - 1i64, sy + 1i64, 22u8, wing_t)
-        gput(mut buf, w, h, sx, sy + 1i64, 21u8, wing_t)
-        gput(mut buf, w, h, sx + 1i64, sy + 1i64, 24u8, 5u8)
+        // Vampire bat-winged ship rotated across all 8 octants with candle-yellow eyes & fangs
+        match oct {
+            0 => {
+                gput(mut buf, w, h, sx, sy - 1i64, 24u8, 5u8)
+                gput(mut buf, w, h, sx - 2i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx + 2i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, ex_gl, ex_t)
+            },
+            1 => {
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 24u8, 5u8)
+                gput(mut buf, w, h, sx - 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 22u8, wing_t)
+            },
+            2 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 21u8, wing_t)
+                gput(mut buf, w, h, sx, sy - 1i64, 22u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 23u8, 5u8)
+                gput(mut buf, w, h, sx - 2i64, sy, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 18u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 2i64, sy, 15u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 21u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 24u8, 5u8)
+            },
+            3 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx, sy - 1i64, 21u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 23u8, 5u8)
+            },
+            4 => {
+                gput(mut buf, w, h, sx, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 2i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx + 2i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 23u8, 5u8)
+            },
+            5 => {
+                gput(mut buf, w, h, sx, sy - 1i64, 22u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 21u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 23u8, 5u8)
+            },
+            6 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 23u8, 5u8)
+                gput(mut buf, w, h, sx, sy - 1i64, 21u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 22u8, wing_t)
+                gput(mut buf, w, h, sx - 2i64, sy, 34u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 19u8, wing_t)
+                gput(mut buf, w, h, sx + 2i64, sy, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 24u8, 5u8)
+                gput(mut buf, w, h, sx, sy + 1i64, 22u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 21u8, wing_t)
+            },
+            _ => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 24u8, 5u8)
+                gput(mut buf, w, h, sx - 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 20u8, 6u8)
+                gput(mut buf, w, h, sx + 1i64, sy, 22u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 21u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, ex_gl, ex_t)
+            },
+        }
     } else {
-        // Distinctive winged mining craft with animated engine exhaust
-        let wing_t: u8 = if shield_blink { 6u8 } else { 4u8 }
-        let hull_t: u8 = if shield_blink { 6u8 } else { 5u8 }
-        gput(mut buf, w, h, sx - 1i64, sy - 1i64, 12u8, wing_t)
-        gput(mut buf, w, h, sx, sy - 1i64, 10u8, wing_t)
-        gput(mut buf, w, h, sx + 1i64, sy - 1i64, 13u8, wing_t)
-
-        gput(mut buf, w, h, sx - 3i64, sy, ex2, 3u8)
-        gput(mut buf, w, h, sx - 2i64, sy, ex1, 6u8)
-        gput(mut buf, w, h, sx - 1i64, sy, 10u8, wing_t)
-        gput(mut buf, w, h, sx, sy, 8u8, hull_t)
-        gput(mut buf, w, h, sx + 1i64, sy, 7u8, hull_t)
-        gput(mut buf, w, h, sx + 2i64, sy, 15u8, 6u8)
-
-        gput(mut buf, w, h, sx - 1i64, sy + 1i64, 11u8, wing_t)
-        gput(mut buf, w, h, sx, sy + 1i64, 10u8, wing_t)
-        gput(mut buf, w, h, sx + 1i64, sy + 1i64, 14u8, wing_t)
+        // Distinctive winged mining craft rotated clearly across all 8 octants
+        match oct {
+            0 => {
+                gput(mut buf, w, h, sx, sy - 1i64, 24u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 11u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 12u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 36u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 14u8, wing_t)
+            },
+            1 => {
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 24u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 25u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 11u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 28u8, wing_t)
+            },
+            2 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 12u8, wing_t)
+                gput(mut buf, w, h, sx, sy - 1i64, 10u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 13u8, wing_t)
+                gput(mut buf, w, h, sx - 2i64, sy, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 10u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 7u8, hull_t)
+                gput(mut buf, w, h, sx + 2i64, sy, 15u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 11u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 10u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 14u8, wing_t)
+            },
+            3 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx, sy - 1i64, 26u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 27u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 12u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 23u8, nose_t)
+            },
+            4 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 35u8, wing_t)
+                gput(mut buf, w, h, sx, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 13u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 12u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 11u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 23u8, nose_t)
+            },
+            5 => {
+                gput(mut buf, w, h, sx, sy - 1i64, 25u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 11u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 28u8, wing_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 23u8, nose_t)
+            },
+            6 => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 35u8, wing_t)
+                gput(mut buf, w, h, sx, sy - 1i64, 10u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy - 1i64, 11u8, wing_t)
+                gput(mut buf, w, h, sx - 2i64, sy, 34u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 7u8, hull_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 10u8, wing_t)
+                gput(mut buf, w, h, sx + 2i64, sy, ex_gl, ex_t)
+                gput(mut buf, w, h, sx - 1i64, sy + 1i64, 36u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 10u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, 12u8, wing_t)
+            },
+            _ => {
+                gput(mut buf, w, h, sx - 1i64, sy - 1i64, 24u8, nose_t)
+                gput(mut buf, w, h, sx - 1i64, sy, 12u8, wing_t)
+                gput(mut buf, w, h, sx, sy, 8u8, hull_t)
+                gput(mut buf, w, h, sx + 1i64, sy, 26u8, wing_t)
+                gput(mut buf, w, h, sx, sy + 1i64, 27u8, wing_t)
+                gput(mut buf, w, h, sx + 1i64, sy + 1i64, ex_gl, ex_t)
+            },
+        }
     }
 
     if g.invuln_ms > 0u64 {
         let arc_t: u8 = if shield_blink { 6u8 } else { 5u8 }
-        gput(mut buf, w, h, sx + 3i64, sy - 1i64, 26u8, arc_t)
-        gput(mut buf, w, h, sx + 3i64, sy, 19u8, arc_t)
-        gput(mut buf, w, h, sx + 3i64, sy + 1i64, 28u8, arc_t)
+        gput(mut buf, w, h, sx - 2i64, sy - 1i64, 25u8, arc_t)
+        gput(mut buf, w, h, sx + 2i64, sy - 1i64, 26u8, arc_t)
+        gput(mut buf, w, h, sx - 2i64, sy + 1i64, 27u8, arc_t)
+        gput(mut buf, w, h, sx + 2i64, sy + 1i64, 28u8, arc_t)
     }
 }
 
@@ -911,7 +1388,23 @@ priv fn shields_text(shields: u8, blood_red: bool) -> str {
     out
 }
 
-/// Renders full-screen Shard Run gameplay, HUD, and victory/game-over overlay into `v`.
+priv fn nuke_bar_text(nuke_ms: u64) -> str {
+    let filled = std.num.min<u64>(8u64, (nuke_ms * 8u64) / NUKE_CHARGE_MS)
+    let out = std.text.with_capacity(32u64)
+    for i in 0..8u64 {
+        out.push(if i < filled { "█" } else { "░" })
+    }
+    out
+}
+
+priv fn hint_pair(mut v: tui.View<Msg>, th: tui.Theme, key: str, label: str) {
+    v.rich(background: th.raised) { v =>
+        v.span(key, pen_style(th.title, th.raised, true))
+        v.span(" ${label}", pen_style(th.quiet, th.raised))
+    }
+}
+
+/// Renders full-screen 360-degree Shard Run arena gameplay, HUD, nuke meter, and overlays into `v`.
 pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
     let vw = v.width()
     let vh = v.height()
@@ -955,14 +1448,18 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
             th.ok
         }
         let pct = g.progress / 10u64
+        let deg = heading_degrees(g.angle)
+        let hdg_lbl = "${heading_arrow(g.angle)}${pad3_deg(deg)}°"
+        let nuke_ready = g.nuke_ms >= NUKE_CHARGE_MS
+        let hud_gap: u8 = if vw >= 100u16 { 2u8 } else { 1u8 }
 
         v.col_keyed("root", width: .Fill, height: .Fill, background: th.sunken) { v =>
-            // Top compact HUD (1 row)
-            v.row_keyed("game_hud", width: .Fill, height: .fixed(1u16), gap: 2, background: th.raised, padding: .x(1)) { v =>
+            // Top compact HUD (1 row) with heading readout and exact 10s Nuke meter / "NUKE READY"
+            v.row_keyed("game_hud", width: .Fill, height: .fixed(1u16), gap: hud_gap, background: th.raised, padding: .x(1)) { v =>
                 let game_title = if is_vamp { "${motif} BLOOD FLIGHT" } else { "${motif} SHARD RUN" }
                 v.text(game_title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
                 v.rich { v =>
-                    v.span("Shields ", pen_style(th.quiet))
+                    if vw >= 96u16 { v.span("Shields ", pen_style(th.quiet)) }
                     v.span(shields_text(g.shields, is_vamp), pen_bold(th.accent))
                 }
                 v.rich { v =>
@@ -973,32 +1470,47 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                     v.span("Reef ", pen_style(th.quiet))
                     v.span("${pct}%", pen_bold(sec))
                 }
-                if g.streak >= 2u64 && vw >= 88u16 {
-                    v.badge("★x${g.streak}", pen_style(th.warn, th.sunken, true))
+                v.text(hdg_lbl, foreground: th.text.foreground, attributes: th.text.attributes)
+                if nuke_ready {
+                    v.badge("NUKE READY", pen_style(th.warn, th.sunken, true))
+                } else {
+                    let nuke_pct = (g.nuke_ms * 100u64) / NUKE_CHARGE_MS
+                    v.rich { v =>
+                        v.span("Nuke ", pen_style(th.quiet))
+                        v.span(nuke_bar_text(g.nuke_ms), pen_bold(th.accent))
+                        if vw >= 106u16 { v.span(" ${nuke_pct}%", pen_style(th.quiet)) }
+                    }
                 }
-                if vw >= 104u16 {
+                if vw >= 114u16 {
                     v.badge(s.palette.short_name(), pen_style(th.accent, th.selected, true))
                 }
                 v.spacer(.Fill, .fixed(1u16))
                 v.badge(status_lbl, pen_style(status_pen, th.sunken, true))
             }
 
-            // Full playfield rendered with run-coalesced `v.rich` rows (1 node per row)
+            // Full arena rendered with run-coalesced `v.rich` rows (1 node per row)
             let wu = pw.to_u64()
             let hu = ph.to_u64()
             let buf = Vec.filled<GCell>(wu * hu, GCell {})
-            paint_backdrop(mut buf, wu, hu, g.seed, g.elapsed_ms, is_vamp)
+            paint_backdrop(mut buf, wu, hu, g, is_vamp)
+            paint_nuke_wave(mut buf, wu, hu, g)
 
+            for i in 0..g.portals.len() {
+                paint_portal(mut buf, wu, hu, g.portals[i], g.elapsed_ms)
+            }
             for i in 0..g.hazards.len() {
-                paint_hazard(mut buf, wu, hu, g.hazards[i], is_vamp)
+                paint_hazard(mut buf, wu, hu, g.hazards[i], g.elapsed_ms, is_vamp)
             }
             let head_gl: u8 = if is_vamp { 23u8 } else { 3u8 }
             for i in 0..g.bolts.len() {
                 let b = g.bolts[i]
                 let bx = b.x16 / FX_SCALE
                 let by = b.y16 / FX_SCALE
-                gput(mut buf, wu, hu, bx - 2i64, by, 9u8, 3u8)
-                gput(mut buf, wu, hu, bx - 1i64, by, 10u8, 4u8)
+                let tx = (b.x16 - b.vx16) / FX_SCALE
+                let ty = (b.y16 - b.vy16) / FX_SCALE
+                if tx != bx || ty != by {
+                    gput(mut buf, wu, hu, tx, ty, b.dir_glyph, 4u8)
+                }
                 gput(mut buf, wu, hu, bx, by, head_gl, 6u8)
             }
             for i in 0..g.sparks.len() {
@@ -1058,10 +1570,12 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                 }
             }
 
-            // Bottom in-game controls bar (1 row, explicit "Auto-fire" even at 80 cols)
-            let hints: Vec<tui.kit.KeyHint> = if vw >= 96u16 {
-                [
-                    tui.kit.KeyHint { key: "WASD/Arrows", label: "steer" },
+            // Bottom in-game controls bar (1 row; clean & zero truncation at both 80x24 and 120x40)
+            if vw >= 106u16 {
+                let hints: Vec<tui.kit.KeyHint> = [
+                    tui.kit.KeyHint { key: "A/D←→", label: "turn" },
+                    tui.kit.KeyHint { key: "W/S↑↓", label: "thrust/brake" },
+                    tui.kit.KeyHint { key: "Space", label: "nuke" },
                     tui.kit.KeyHint { key: "Auto-fire", label: "ON" },
                     tui.kit.KeyHint { key: "p", label: "play/pause" },
                     tui.kit.KeyHint { key: "t", label: "theme" },
@@ -1069,32 +1583,33 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                     tui.kit.KeyHint { key: "Esc", label: "gallery" },
                     tui.kit.KeyHint { key: "q", label: "quit" },
                 ]
+                tui.kit.key_hints(mut v, "game_hints", hints)
             } else {
-                [
-                    tui.kit.KeyHint { key: "WASD/↑↓←→", label: "fly" },
-                    tui.kit.KeyHint { key: "Auto-fire", label: "ON" },
-                    tui.kit.KeyHint { key: "p", label: "play/pause" },
-                    tui.kit.KeyHint { key: "t", label: "theme" },
-                    tui.kit.KeyHint { key: "r", label: "retry" },
-                    tui.kit.KeyHint { key: "Esc", label: "back" },
-                    tui.kit.KeyHint { key: "q", label: "quit" },
-                ]
+                v.row_keyed("game_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
+                    hint_pair(mut v, th, "A/D", "turn")
+                    hint_pair(mut v, th, "W/S", "push/stop")
+                    hint_pair(mut v, th, "Space", "nuke")
+                    hint_pair(mut v, th, "p", "play/pause")
+                    hint_pair(mut v, th, "t", "theme")
+                    hint_pair(mut v, th, "r", "retry")
+                    hint_pair(mut v, th, "Esc", "back")
+                    hint_pair(mut v, th, "q", "quit")
+                }
             }
-            tui.kit.key_hints(mut v, "game_hints", hints)
 
             // Victory / Game Over / Pause overlay card
             if !(g.phase is .Playing) || g.paused {
                 let ov_title = if g.phase is .Victory {
-                    if is_vamp { "▼ BLOOD REEF CLEARED!" } else { "✦ REEF CLEARED!" }
+                    if is_vamp { "▼ BLOOD SECTOR CLEARED!" } else { "✦ ARENA CLEARED!" }
                 } else if g.phase is .GameOver {
                     "SHIELDS DEPLETED"
                 } else {
                     "FLIGHT PAUSED"
                 }
                 let ov_msg = if g.phase is .Victory {
-                    "Score ${g.score} · Mined ${g.cleared} · Direct ${g.direct_hits}"
+                    "Score ${g.score} · Cleared ${g.cleared} · Nukes ${g.nuke_count}"
                 } else if g.phase is .GameOver {
-                    "Score ${g.score} · Reached ${pct}% of the reef"
+                    "Score ${g.score} · Reached ${pct}% · Nukes ${g.nuke_count}"
                 } else {
                     "p resume · t theme · r retry · Esc gallery"
                 }
@@ -1109,7 +1624,7 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                     border_color: th.border_focus,
                     padding: .x(1),
                     backdrop: true,
-                    trap_focus: true,
+                    trap_focus: false,
                 ) { v =>
                     card_header(mut v, th, ov_title, s.palette.short_name(), true)
                     v.divider(foreground: th.border, border: .Single)
@@ -1117,10 +1632,19 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                     v.spacer(.Fill, .fixed(1u16))
                     v.row_keyed("game_ov_btns", width: .Fill, height: .fixed(1u16), gap: 1, justify: .End) { v =>
                         if g.paused && (g.phase is .Playing) {
-                            action_btn(mut v, th, "gm_resume", "▶ Resume [p]", Msg.GameTogglePause, v.is_focused(v.child_id("gm_resume")))
+                            v.row_keyed("gm_resume", height: .fixed(1u16), background: th.selected) { v =>
+                                v.on_click(Msg.GameTogglePause)
+                                v.badge("▶ Resume [p]", pen_style(th.accent, th.selected, true))
+                            }
                         }
-                        action_btn(mut v, th, "gm_retry", "↺ Retry [r]", Msg.GameRetry, v.is_focused(v.child_id("gm_retry")))
-                        action_btn(mut v, th, "gm_back", "Esc Back", Msg.GameExit, v.is_focused(v.child_id("gm_back")))
+                        v.row_keyed("gm_retry", height: .fixed(1u16), background: th.sunken) { v =>
+                            v.on_click(Msg.GameRetry)
+                            v.badge("↺ Retry [r]", pen_style(th.text, th.sunken, false))
+                        }
+                        v.row_keyed("gm_back", height: .fixed(1u16), background: th.sunken) { v =>
+                            v.on_click(Msg.GameExit)
+                            v.badge("Esc Back", pen_style(th.text, th.sunken, false))
+                        }
                     }
                 }
             }
