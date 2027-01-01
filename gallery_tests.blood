@@ -1,0 +1,284 @@
+/// Deterministic headless tests for the Blood TUI Widget Gallery using `tui.TestApp`.
+namespace blood_tui_demo
+
+priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
+    let _ = app.draw { mut v =>
+        s.focus_target = classify_focus(v.focused)
+        draw_gallery(s, mut v)
+    }
+}
+
+priv fn send_key(mut app: tui.TestApp<Msg>, mut s: State, code: u32, mods: u8 = 0u8) -> tui.Action {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    let act = match app.press(code, mods) {
+        .Some(ix) => match app.rt.msg_at(ix) {
+            .Some(m) => apply_msg(mut s, m, app.now_ns),
+            .None => .None,
+        },
+        .None => handle_event(mut s, ev, s.focus_target, app.now_ns),
+    }
+    render_frame(mut app, mut s)
+    act
+}
+
+priv fn assert_clean_audit(app: tui.TestApp<Msg>) {
+    let lint = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert lint.len() == 0u64
+    let frame_issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert frame_issues.len() == 0u64
+    let focus_issues = tui.audit_focus(app.rt)
+    assert focus_issues.len() == 0u64
+}
+
+test "initial 80x24 render passes layout, frame, and focus audits" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    assert_clean_audit(app)
+    assert app.contains("BLOOD WIDGET GALLERY")
+    assert app.contains("PALETTE DROPDOWN")
+    assert app.contains("BORDER SELECTOR")
+    assert app.contains("ANIMATED SPINNERS")
+    assert app.contains("BUILD PIPELINE")
+    assert app.contains("Focus ▸ Palette Dropdown")
+    assert app.contains("╭")
+    assert !app.contains("…")
+}
+
+test "monochrome 80x24 and wider 104x30 renders pass audits across all palettes" {
+    for i in 0..PALETTE_COUNT {
+        let s = State.new(0u64)
+        s.palette = palette_from_index(i)
+        let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+        render_frame(mut mono, mut s)
+        assert_clean_audit(mono)
+        assert mono.contains(s.palette.name())
+
+        let wide = tui.TestApp.new<Msg>(104u16, 30u16)
+        render_frame(mut wide, mut s)
+        assert_clean_audit(wide)
+    }
+}
+
+test "dropdown keyboard open, move, cancel preserves committed palette" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.palette == Palette.Crimson
+
+    // Open dropdown with Enter on focused palette trigger
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+    assert s.dropdown_open
+    assert s.focus_target == FocusTarget.DropdownMenu
+    assert app.contains("SELECT STUDIO PALETTE")
+    assert app.contains("Focus ▸ Palette Menu")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Overlay drops directly below the trigger within the left 38 columns, leaving live widgets visible
+    let .Some(trig) = app.rt.node_rect(id_palette_trigger()) else { assert false; return }
+    let .Some(ov) = app.rt.node_rect(id_palette_overlay()) else { assert false; return }
+    assert ov.y == trig.y + 1u16
+    assert ov.x + ov.w <= 38u16
+    assert app.contains("ANIMATED SPINNERS")
+    assert app.contains("BUILD PIPELINE")
+
+    // Bottom key hints show only active menu keys while open (not inactive p/s/r shortcuts)
+    let hints_row = app.row(23u64)
+    assert std.text.contains(hints_row, "↑/↓ move")
+    assert std.text.contains(hints_row, "Enter confirm")
+    assert std.text.contains(hints_row, "Esc cancel")
+    assert std.text.contains(hints_row, "q quit")
+    assert !std.text.contains(hints_row, "pause")
+    assert !std.text.contains(hints_row, "speed")
+    assert !std.text.contains(hints_row, "reset")
+
+    // Also stays within the left 38 columns on wider viewports
+    let wide = tui.TestApp.new<Msg>(104u16, 30u16)
+    render_frame(mut wide, mut s)
+    let .Some(w_ov) = wide.rt.node_rect(id_palette_overlay()) else { assert false; return }
+    assert w_ov.x + w_ov.w <= 38u16
+    assert_clean_audit(wide)
+
+    // Move down twice to Amber Signal; committed palette stays Crimson until confirmed
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    assert s.dropdown_cursor == Palette.Amber.index()
+    assert s.palette == Palette.Crimson
+    assert app.contains("Preview: Dark · Amber accent")
+    assert !app.contains("…")
+
+    // Cancel with Escape restores committed state, focus, and main key hints
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+    assert s.palette == Palette.Crimson
+    assert s.focus_target == FocusTarget.PaletteDropdown
+    assert app.contains("Palette dropdown cancelled")
+    assert std.text.contains(app.row(23u64), "p pause")
+    assert_clean_audit(app)
+}
+
+test "dropdown keyboard move and confirm updates palette visibly" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Open with shortcut 'd', move up (wraps to Ivory Studio), confirm with Enter
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    assert s.dropdown_cursor == Palette.Ivory.index()
+    assert app.contains("Preview: Light · Studio paper")
+    assert !app.contains("…")
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+
+    assert !s.dropdown_open
+    assert s.palette == Palette.Ivory
+    assert app.contains("Ivory Studio")
+    assert app.contains("Applied palette: Ivory Studio")
+    assert app.contains("◇ BLOOD WIDGET GALLERY")
+    assert_clean_audit(app)
+}
+
+test "distinct segmented border selector responds to Tab, arrows, and click" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.frame_style == FrameStyle.Rounded
+    assert app.contains("╭")
+
+    // Tab moves focus from Palette Dropdown -> Border Selector
+    let _ = send_key(mut app, mut s, terminal.KEY_TAB)
+    assert s.focus_target == FocusTarget.BorderSelector
+    assert app.contains("Focus ▸ Border Selector")
+
+    // Right arrow picks Double borders and updates rendered frame glyphs
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.frame_style == FrameStyle.Double
+    assert app.contains("╔")
+    assert app.contains("Active: Double")
+    assert_clean_audit(app)
+
+    // Right arrow again picks Thick borders
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.frame_style == FrameStyle.Thick
+    assert app.contains("┏")
+
+    // Left arrow returns to Double
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    assert s.frame_style == FrameStyle.Double
+
+    // Enter cycles to Thick, and Tab advances to Play button
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER)
+    assert s.frame_style == FrameStyle.Thick
+    let _ = send_key(mut app, mut s, terminal.KEY_TAB)
+    assert s.focus_target == FocusTarget.PlayButton
+    assert app.contains("Focus ▸ Play / Pause")
+    assert_clean_audit(app)
+}
+
+test "animated spinners and live progress meter advance, pause, scale with tempo, and reset" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    let f0 = s.spinner_frame(app.now_ns)
+    let p0 = s.primary_permille(app.now_ns)
+    assert f0 == 0u64
+    assert p0 == 0u16
+    assert app.contains("⠋ Braille 00/10")
+    assert app.contains("▁ Wave   00/14")
+
+    // Advance 8 frames (720ms) into the descending half of the 14-frame wave bounce
+    app.tick(720_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.spinner_frame(app.now_ns) == 8u64
+    assert wave_glyph(8u64) == "▇"
+    assert app.contains("▇ Wave   08/14")
+
+    // Frame 13 (1170ms = +450ms) is the final descending step before wrapping to 00/14 at frame 14
+    app.tick(450_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.spinner_frame(app.now_ns) == 13u64
+    assert wave_glyph(13u64) == "▂"
+    assert app.contains("▂ Wave   13/14")
+
+    app.tick(90_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.spinner_frame(app.now_ns) == 14u64
+    assert wave_glyph(14u64) == "▁"
+    assert app.contains("▁ Wave   00/14")
+
+    // Advance to 2000ms total (+740ms) at 1.0x tempo: progress reaches 25% (250 permille)
+    app.tick(740_000_000u64)
+    render_frame(mut app, mut s)
+    let f1 = s.spinner_frame(app.now_ns)
+    let p1 = s.primary_permille(app.now_ns)
+    assert f1 > f0
+    assert p1 == 250u16
+    assert app.contains("Layout  25%")
+
+    // Pause with 'p': ticking time must freeze both spinner frame and progress meter
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.paused
+    assert app.contains("PAUSED")
+    app.tick(3_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.spinner_frame(app.now_ns) == f1
+    assert s.primary_permille(app.now_ns) == p1
+
+    // Resume and switch to 2.0x tempo: 1000ms real time advances 2000ms virtual (+25% -> 50%)
+    let _ = send_key(mut app, mut s, 'p')
+    let _ = send_key(mut app, mut s, 's')
+    assert s.tempo == Tempo.Fast
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.primary_permille(app.now_ns) == 500u16
+    assert app.contains("Rasterize  50%")
+
+    // Reset meter with 'r' returns primary progress to 0%
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.primary_permille(app.now_ns) == 0u16
+    assert app.contains("Declaring   0%")
+    assert_clean_audit(app)
+}
+
+test "q triggers clean quit action" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let act = send_key(mut app, mut s, 'q')
+    assert act == tui.Action.Quit
+}
+
+test "mouse click activates dropdown option and border selector" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Open dropdown and click option 2 (Amber Signal)
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let opt_id = id_dropdown_menu().child("opt_2")
+    let .Some(rect) = app.rt.node_rect(opt_id) else { assert false; return }
+    let .Some(ix) = app.click(rect.x + 1u16, rect.y) else { assert false; return }
+    let .Some(msg) = app.rt.msg_at(ix) else { assert false; return }
+    let _ = apply_msg(mut s, msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert !s.dropdown_open
+    assert s.palette == Palette.Amber
+    assert app.contains("Amber Signal")
+    assert_clean_audit(app)
+
+    // Click option 2 (Thick) directly in the segmented border selector
+    let .Some(b_rect) = app.rt.node_rect(id_border_opt(2u64)) else { assert false; return }
+    let .Some(b_ix) = app.click(b_rect.x + 1u16, b_rect.y) else { assert false; return }
+    let .Some(b_msg) = app.rt.msg_at(b_ix) else { assert false; return }
+    let _ = apply_msg(mut s, b_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.frame_style == FrameStyle.Thick
+    assert app.contains("┏")
+    assert app.contains("Active: Thick")
+    assert_clean_audit(app)
+}

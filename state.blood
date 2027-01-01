@@ -1,0 +1,490 @@
+/// Application state, domain types, animation math, and keyboard/message transitions
+/// for the Blood TUI Widget Gallery.
+namespace blood_tui_demo
+
+/// Curated studio palettes selectable from the keyboard dropdown.
+@derive(Copy, std.Eq, std.Show)
+pub enum Palette {
+    Crimson,
+    Emerald,
+    Amber,
+    Cobalt,
+    Ivory,
+}
+
+pub const PALETTE_COUNT: u64 = 5u64
+
+pub fn palette_from_index(idx: u64) -> Palette {
+    match idx % PALETTE_COUNT {
+        0 => .Crimson,
+        1 => .Emerald,
+        2 => .Amber,
+        3 => .Cobalt,
+        _ => .Ivory,
+    }
+}
+
+pub fn Palette.index(p: Palette) -> u64 {
+    match p {
+        .Crimson => 0u64,
+        .Emerald => 1u64,
+        .Amber => 2u64,
+        .Cobalt => 3u64,
+        .Ivory => 4u64,
+    }
+}
+
+pub fn Palette.name(p: Palette) -> str {
+    match p {
+        .Crimson => "Crimson Forge",
+        .Emerald => "Emerald Lab",
+        .Amber => "Amber Signal",
+        .Cobalt => "Cobalt Night",
+        .Ivory => "Ivory Studio",
+    }
+}
+
+pub fn Palette.short_name(p: Palette) -> str {
+    match p {
+        .Crimson => "Crimson",
+        .Emerald => "Emerald",
+        .Amber => "Amber",
+        .Cobalt => "Cobalt",
+        .Ivory => "Ivory",
+    }
+}
+
+pub fn Palette.glyph(p: Palette) -> str {
+    match p {
+        .Crimson => "◆",
+        .Emerald => "◈",
+        .Amber => "▲",
+        .Cobalt => "●",
+        .Ivory => "◇",
+    }
+}
+
+pub fn Palette.tone_tag(p: Palette) -> str {
+    if p is .Ivory { "Light" } else { "Dark" }
+}
+
+pub fn Palette.summary(p: Palette) -> str {
+    match p {
+        .Crimson => "Dark · Crimson accent · Warm forge",
+        .Emerald => "Dark · Emerald accent · Cool lab",
+        .Amber => "Dark · Amber accent · Telemetry",
+        .Cobalt => "Dark · Cobalt accent · Deep night",
+        .Ivory => "Light · Crisp paper · Studio ink",
+    }
+}
+
+/// Concise preview line for the left-column dropdown menu (`<= 21` cols).
+pub fn Palette.preview(p: Palette) -> str {
+    match p {
+        .Crimson => "Dark · Crimson accent",
+        .Emerald => "Dark · Emerald accent",
+        .Amber => "Dark · Amber accent",
+        .Cobalt => "Dark · Cobalt accent",
+        .Ivory => "Light · Studio paper",
+    }
+}
+
+/// Resolves a semantic `tui.Theme` for `p` at `depth`, preserving contrast across color depths.
+pub fn resolve_theme(p: Palette, depth: std.sys.ColorDepth) -> tui.Theme {
+    let mode: ui.tokens.Theme = if p is .Ivory { .Light } else { .Dark }
+    let base = tui.Theme.from(mode, depth)
+    let accent = match p {
+        .Crimson => base.danger,
+        .Emerald => base.ok,
+        .Amber => base.warn,
+        .Cobalt => base.link,
+        .Ivory => base.accent,
+    }
+    let border_focus = if accent.foreground.is_default() { base.border_focus } else { accent.foreground }
+    tui.Theme { accent, border_focus, ..base }
+}
+
+/// Complementary pen paired with each palette for secondary gauges and badges.
+pub fn secondary_pen(p: Palette, th: tui.Theme) -> tui.InkPen {
+    match p {
+        .Crimson => th.warn,
+        .Emerald | .Ivory => th.link,
+        .Amber | .Cobalt => th.ok,
+    }
+}
+
+/// Border styles controlled by the horizontal segmented radio selector.
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameStyle {
+    Rounded,
+    Double,
+    Thick,
+    Single,
+}
+
+pub const FRAME_COUNT: u64 = 4u64
+
+pub fn frame_from_index(idx: u64) -> FrameStyle {
+    match idx % FRAME_COUNT {
+        0 => .Rounded,
+        1 => .Double,
+        2 => .Thick,
+        _ => .Single,
+    }
+}
+
+pub fn FrameStyle.index(f: FrameStyle) -> u64 {
+    match f {
+        .Rounded => 0u64,
+        .Double => 1u64,
+        .Thick => 2u64,
+        .Single => 3u64,
+    }
+}
+
+pub fn FrameStyle.name(f: FrameStyle) -> str {
+    match f {
+        .Rounded => "Rounded",
+        .Double => "Double",
+        .Thick => "Thick",
+        .Single => "Single",
+    }
+}
+
+pub fn FrameStyle.short_name(f: FrameStyle) -> str {
+    match f {
+        .Rounded => "Round",
+        .Double => "Double",
+        .Thick => "Thick",
+        .Single => "Single",
+    }
+}
+
+pub fn FrameStyle.swatch(f: FrameStyle) -> str {
+    match f {
+        .Rounded => "╭─╮ ╰─╯",
+        .Double => "╔═╗ ╚═╝",
+        .Thick => "┏━┓ ┗━┛",
+        .Single => "┌─┐ └─┘",
+    }
+}
+
+pub fn FrameStyle.to_border(f: FrameStyle) -> tui.Border {
+    match f {
+        .Rounded => .Rounded,
+        .Double => .Double,
+        .Thick => .Thick,
+        .Single => .Single,
+    }
+}
+
+/// Animation playback tempo.
+@derive(Copy, std.Eq, std.Show)
+pub enum Tempo {
+    Slow,
+    Normal,
+    Fast,
+}
+
+pub fn Tempo.label(t: Tempo) -> str {
+    match t {
+        .Slow => "0.5x",
+        .Normal => "1.0x",
+        .Fast => "2.0x",
+    }
+}
+
+pub fn Tempo.scale_x10(t: Tempo) -> u64 {
+    match t {
+        .Slow => 5u64,
+        .Normal => 10u64,
+        .Fast => 20u64,
+    }
+}
+
+pub fn Tempo.step(t: Tempo, forward: bool) -> Tempo {
+    if forward {
+        match t {
+            .Slow => .Normal,
+            .Normal => .Fast,
+            .Fast => .Slow,
+        }
+    } else {
+        match t {
+            .Slow => .Fast,
+            .Normal => .Slow,
+            .Fast => .Normal,
+        }
+    }
+}
+
+/// Identifies the currently focused interactive control for focus hints and arrow routing.
+@derive(Copy, std.Eq, std.Show)
+pub enum FocusTarget {
+    PaletteDropdown,
+    BorderSelector,
+    PlayButton,
+    SpeedButton,
+    ResetButton,
+    DropdownMenu,
+    Other,
+}
+
+/// Canonical `tui.Id` paths matching the keyed tree emitted by `draw_gallery`.
+pub fn id_root() -> tui.Id { tui.Id.root().child("root") }
+pub fn id_left() -> tui.Id { id_root().child("stage").child("left") }
+pub fn id_palette_trigger() -> tui.Id { id_left().child("palette_card").child("palette_dd") }
+pub fn id_border_selector() -> tui.Id { id_left().child("border_card").child("border_sel") }
+pub fn id_border_opt(index: u64) -> tui.Id { id_border_selector().child("opt_${index}") }
+pub fn id_palette_overlay() -> tui.Id { id_root().child("palette_overlay") }
+pub fn id_play_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("play_btn") }
+pub fn id_speed_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("speed_btn") }
+pub fn id_reset_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("reset_btn") }
+pub fn id_dropdown_menu() -> tui.Id { id_root().child("palette_overlay").child("dd_menu") }
+
+pub fn classify_focus(focused: tui.Id) -> FocusTarget {
+    if focused == id_dropdown_menu() { .DropdownMenu }
+    else if focused == id_palette_trigger() { .PaletteDropdown }
+    else if focused == id_border_selector() { .BorderSelector }
+    else if focused == id_play_btn() { .PlayButton }
+    else if focused == id_speed_btn() { .SpeedButton }
+    else if focused == id_reset_btn() { .ResetButton }
+    else { .Other }
+}
+
+/// Messages dispatched by buttons, clickable rows, and overlays.
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg {
+    DropdownOpen,
+    DropdownHighlight { index: u64 },
+    DropdownConfirmCursor,
+    DropdownPick { index: u64 },
+    DropdownCancel,
+    BorderSet { index: u64 },
+    BorderStep { delta: i64 },
+    TogglePause,
+    TempoStep { forward: bool },
+    ResetMeter,
+}
+
+/// Complete gallery state. Animation phase is stored as accumulated virtual milliseconds up to
+/// `anchor_ns`, keeping `draw_gallery` pure and repeatable across settlement passes.
+pub struct State {
+    pub palette: Palette = .Crimson,
+    pub frame_style: FrameStyle = .Rounded,
+    pub tempo: Tempo = .Normal,
+    pub paused: bool = false,
+    pub dropdown_open: bool = false,
+    pub dropdown_cursor: u64 = 0u64,
+    pub anchor_ns: u64 = 0u64,
+    pub accum_ms: u64 = 0u64,
+    pub meter_origin_ms: u64 = 0u64,
+    pub toast_kind: tui.kit.ToastKind = .Info,
+    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette Dropdown, ←/→ changes Border",
+    pub last_event: str = "Initialized Blood TUI Studio",
+    pub focus_target: FocusTarget = .PaletteDropdown,
+}
+
+pub fn State.new(start_ns: u64) -> State {
+    State { anchor_ns: start_ns }
+}
+
+/// Virtual elapsed animation milliseconds at `now_ns` (pure, zero side effects).
+pub fn State.virtual_ms(s: State, now_ns: u64) -> u64 {
+    if s.paused { return s.accum_ms }
+    let dt_ns = if now_ns >= s.anchor_ns { now_ns - s.anchor_ns } else { 0u64 }
+    s.accum_ms + ((dt_ns / 1_000_000u64) * s.tempo.scale_x10()) / 10u64
+}
+
+priv fn checkpoint_anim(mut s: State, now_ns: u64) {
+    s.accum_ms = s.virtual_ms(now_ns)
+    s.anchor_ns = now_ns
+}
+
+/// Discrete spinner frame counter (advances every 90 virtual ms).
+pub fn State.spinner_frame(s: State, now_ns: u64) -> u64 {
+    s.virtual_ms(now_ns) / 90u64
+}
+
+/// Primary progress meter value in `0..=1000` permille (cycles over 8s with a brief hold at 100%).
+pub fn State.primary_permille(s: State, now_ns: u64) -> u16 {
+    let vms = s.virtual_ms(now_ns)
+    let since = if vms >= s.meter_origin_ms { vms - s.meter_origin_ms } else { 0u64 }
+    let cycle = since % 9200u64
+    if cycle >= 8000u64 { 1000u16 } else { ((cycle * 1000u64) / 8000u64).to_u16() }
+}
+
+/// Secondary triangular-wave signal load meter in `150..=950` permille.
+pub fn State.signal_permille(s: State, now_ns: u64) -> u16 {
+    let phase = (s.virtual_ms(now_ns) / 25u64) % 160u64
+    let tri = if phase < 80u64 { phase } else { 160u64 - phase }
+    (150u64 + tri * 10u64).to_u16()
+}
+
+pub fn progress_stage_label(permille: u16) -> str {
+    if permille >= 1000u16 { "Complete" }
+    else if permille >= 750u16 { "Encoding" }
+    else if permille >= 500u16 { "Rasterize" }
+    else if permille >= 250u16 { "Layout" }
+    else { "Declaring" }
+}
+
+priv const ORBIT_FRAMES: [str; 6] = ["◜", "◠", "◝", "◞", "◡", "◟"]
+priv const WAVE_FRAMES: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+pub fn orbit_glyph(frame: u64) -> str { ORBIT_FRAMES[frame % 6u64].clone() }
+
+pub fn wave_glyph(frame: u64) -> str {
+    let step = frame % 14u64
+    let idx = if step < 8u64 { step } else { 14u64 - step }
+    WAVE_FRAMES[idx].clone()
+}
+
+/// Renders a 21-cell animated scanner bar with the active palette motif glyph.
+pub fn scanner_track(frame: u64, motif: str) -> str {
+    let width = 21u64
+    let cycle = (width - 1u64) * 2u64
+    let step = frame % cycle
+    let pos = if step < width { step } else { cycle - step }
+    let out = std.text.with_capacity(64u64)
+    for i in 0..width {
+        if i == pos { out.push(motif) }
+        else if (i + 1u64 == pos) || (pos + 1u64 == i) { out.push("═") }
+        else { out.push("─") }
+    }
+    out
+}
+
+priv fn commit_palette(mut s: State, idx: u64) -> tui.Action {
+    let chosen = palette_from_index(idx)
+    s.palette = chosen
+    s.dropdown_cursor = chosen.index()
+    s.dropdown_open = false
+    s.toast_kind = .Ok
+    s.toast_msg = "Applied palette: ${chosen.name()} (${chosen.tone_tag()})"
+    s.last_event = "Palette -> ${chosen.name()}"
+    .Redraw
+}
+
+priv fn commit_frame(mut s: State, idx: u64) -> tui.Action {
+    s.frame_style = frame_from_index(idx)
+    s.toast_kind = .Ok
+    s.toast_msg = "Border selector -> ${s.frame_style.name()} (${s.frame_style.swatch()})"
+    s.last_event = "Border -> ${s.frame_style.name()}"
+    .Redraw
+}
+
+priv fn set_dropdown_cursor(mut s: State, idx: u64) -> tui.Action {
+    let next = idx % PALETTE_COUNT
+    s.dropdown_cursor = next
+    let cand = palette_from_index(next)
+    s.toast_kind = .Info
+    s.toast_msg = "Highlighting ${cand.name()} (Enter to apply, Esc to cancel)"
+    .Redraw
+}
+
+/// Applies one routed widget `Msg` at timestamp `now_ns`.
+pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
+    match msg {
+        .DropdownOpen => {
+            s.dropdown_open = true
+            s.dropdown_cursor = s.palette.index()
+            s.toast_kind = .Info
+            s.toast_msg = "Palette menu open · ↑/↓ move, Enter confirm, Esc cancel"
+            .Redraw
+        },
+        .DropdownHighlight { index } => {
+            if !s.dropdown_open || (index % PALETTE_COUNT) == s.dropdown_cursor { .None }
+            else { set_dropdown_cursor(mut s, index) }
+        },
+        .DropdownConfirmCursor => {
+            if !s.dropdown_open { .None } else { commit_palette(mut s, s.dropdown_cursor) }
+        },
+        .DropdownPick { index } => commit_palette(mut s, index),
+        .DropdownCancel => {
+            if !s.dropdown_open { return .None }
+            s.dropdown_open = false
+            s.dropdown_cursor = s.palette.index()
+            s.toast_kind = .Warn
+            s.toast_msg = "Palette dropdown cancelled · kept ${s.palette.name()}"
+            s.last_event = "Cancelled menu (kept ${s.palette.short_name()})"
+            .Redraw
+        },
+        .BorderSet { index } => commit_frame(mut s, index),
+        .BorderStep { delta } => {
+            let cur = s.frame_style.index().to_i64()
+            let n = FRAME_COUNT.to_i64()
+            let next = ((cur + delta) % n + n) % n
+            commit_frame(mut s, next.to_u64())
+        },
+        .TogglePause => {
+            checkpoint_anim(mut s, now_ns)
+            s.paused = !s.paused
+            s.toast_kind = if s.paused { .Warn } else { .Ok }
+            s.toast_msg = if s.paused {
+                "Animation paused · Press p or Play to resume"
+            } else {
+                "Animation resumed at ${s.tempo.label()} tempo"
+            }
+            s.last_event = if s.paused { "Paused live widgets" } else { "Resumed live widgets" }
+            .Redraw
+        },
+        .TempoStep { forward } => {
+            checkpoint_anim(mut s, now_ns)
+            s.tempo = s.tempo.step(forward)
+            s.toast_kind = .Info
+            s.toast_msg = "Tempo set to ${s.tempo.label()}"
+            s.last_event = "Tempo -> ${s.tempo.label()}"
+            .Redraw
+        },
+        .ResetMeter => {
+            checkpoint_anim(mut s, now_ns)
+            s.meter_origin_ms = s.accum_ms
+            s.toast_kind = .Info
+            s.toast_msg = "Live progress meter reset to 0%"
+            s.last_event = "Reset progress meter"
+            .Redraw
+        },
+    }
+}
+
+priv fn is_key(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, 0u8), ev)
+}
+
+/// Handles raw keyboard events that were not activated directly by `tui.Runtime.route_event`.
+pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns: u64) -> tui.Action {
+    if is_key(ev, 'q') || is_key(ev, 'Q') { return .Quit }
+
+    if s.dropdown_open {
+        if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
+            return apply_msg(mut s, .DropdownCancel, now_ns)
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') {
+            return set_dropdown_cursor(mut s, s.dropdown_cursor + 1u64)
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'k') {
+            return set_dropdown_cursor(mut s, s.dropdown_cursor + PALETTE_COUNT - 1u64)
+        }
+        if is_key(ev, terminal.KEY_HOME) { return set_dropdown_cursor(mut s, 0u64) }
+        if is_key(ev, terminal.KEY_END) { return set_dropdown_cursor(mut s, PALETTE_COUNT - 1u64) }
+        return .None
+    }
+
+    if focus is .BorderSelector {
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'h') { return apply_msg(mut s, .BorderStep { delta: -1i64 }, now_ns) }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'l') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
+    } else if focus is .SpeedButton {
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'h') { return apply_msg(mut s, .TempoStep { forward: false }, now_ns) }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'l') { return apply_msg(mut s, .TempoStep { forward: true }, now_ns) }
+    } else if focus is .PaletteDropdown && is_key(ev, terminal.KEY_DOWN) {
+        return apply_msg(mut s, .DropdownOpen, now_ns)
+    }
+
+    if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
+    if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
+    if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }
+    if is_key(ev, 's') { return apply_msg(mut s, .TempoStep { forward: true }, now_ns) }
+    if is_key(ev, 'r') { return apply_msg(mut s, .ResetMeter, now_ns) }
+    .None
+}

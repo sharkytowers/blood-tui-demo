@@ -1,0 +1,5 @@
+# Local build artifacts
+/blood-tui-demo
+/target/
+*.o
+*.out

@@ -1,0 +1,362 @@
+/// Declarative `tui.View<Msg>` layout and widget composition for the Blood Widget Gallery.
+/// Designed to read cleanly at 80x24 and scale gracefully to wider/taller terminals.
+namespace blood_tui_demo
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad3_pct(permille: u16) -> str {
+    let pct = permille.to_u64() / 10u64
+    if pct < 10u64 { "  ${pct}%" } else if pct < 100u64 { " ${pct}%" } else { "${pct}%" }
+}
+
+priv fn format_clock(vms: u64) -> str {
+    "${pad2(vms / 1000u64)}.${(vms % 1000u64) / 100u64}s"
+}
+
+priv fn pen_style(pen: tui.InkPen, bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(), bold: bool = false) -> tui.Style {
+    tui.Style { foreground: pen.foreground, background: bg, attributes: pen.attributes, bold }
+}
+
+priv fn pen_bold(pen: tui.InkPen) -> tui.Style {
+    tui.Style { foreground: pen.foreground, attributes: pen.attributes, bold: true }
+}
+
+priv fn card_header(mut v: tui.View<Msg>, th: tui.Theme, title: str, hint: str, active: bool) {
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.text(title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.spacer(.Fill, .fixed(1))
+        v.text(hint, foreground: if active { th.accent.foreground } else { th.quiet.foreground })
+    }
+}
+
+priv fn action_btn(mut v: tui.View<Msg>, th: tui.Theme, key: str, label: str, move msg: Msg, focused: bool, full_width: bool = false) {
+    let w: tui.Sizing = if full_width { .Fill } else { .Hug }
+    v.button(
+        key,
+        label,
+        move msg,
+        width: w,
+        foreground: if focused { th.accent.foreground } else { th.text.foreground },
+        background: if focused { th.selected } else { th.sunken },
+        bold: focused,
+    )
+}
+
+priv fn spinner_cell(mut v: tui.View<Msg>, th: tui.Theme, glyph: str, glyph_pen: tui.InkPen, label: str, counter: str) {
+    v.rich(width: .Fill) { v =>
+        v.span("${glyph} ", pen_bold(glyph_pen))
+        v.span(label, pen_style(th.text))
+        v.span(counter, pen_style(th.quiet))
+    }
+}
+
+priv fn focus_hint_line(target: FocusTarget, dropdown_open: bool) -> (str, str) {
+    if dropdown_open || (target is .DropdownMenu) {
+        ("Palette Menu", "↑/↓ move · Enter confirm · Esc cancel")
+    } else {
+        match target {
+            .PaletteDropdown => ("Palette Dropdown", "Enter/Space/↓ open menu · Tab next"),
+            .BorderSelector => ("Border Selector", "←/→ pick frame · Enter cycle · Tab next"),
+            .PlayButton => ("Play / Pause", "Enter/Space toggle motion · Tab next"),
+            .SpeedButton => ("Tempo Selector", "←/→ or Enter change speed · Tab next"),
+            .ResetButton => ("Reset Meter", "Enter/Space reset to 0% · Tab next"),
+            _ => ("Gallery", "Tab cycle focus · d menu · q quit"),
+        }
+    }
+}
+
+/// Renders the entire 80x24+ interactive Blood Widget Gallery into `v`.
+pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
+    let th = resolve_theme(s.palette, v.color_depth())
+    let sec = secondary_pen(s.palette, th)
+    let border = s.frame_style.to_border()
+    let now_ns = v.now()
+    let vms = s.virtual_ms(now_ns)
+    let frame = s.spinner_frame(now_ns)
+    let p_main = s.primary_permille(now_ns)
+    let p_sig = s.signal_permille(now_ns)
+    let focus_target = classify_focus(v.focused)
+    let motif = s.palette.glyph()
+    let run_tag = if s.paused { "PAUSED" } else { "LIVE" }
+
+    v.with_theme(th) { v =>
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            // Row 0: Header status bar
+            tui.kit.status_bar(
+                mut v,
+                "header",
+                "${motif} BLOOD WIDGET GALLERY",
+                "${s.palette.short_name()} · ${s.frame_style.name()} · ${s.tempo.label()} · ${run_tag}",
+            )
+
+            // Row 1: Decorative stage ribbon with badges and live clock
+            v.row_keyed("ribbon", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { v =>
+                v.badge("BLOOD 0.0.28", pen_style(th.accent, th.selected, true))
+                v.badge("${motif} ${s.palette.name()}", pen_style(sec, th.raised, true))
+                v.badge(s.frame_style.swatch(), pen_style(th.quiet, th.sunken))
+                v.spacer(.Fill, .fixed(1))
+                v.text("tick ${pad2(frame % 100u64)}  ${format_clock(vms)}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            }
+
+            // Rows 2..19 (18 rows at 80x24): Main two-column stage
+            v.row_keyed("stage", width: .Fill, height: .Fill, gap: 1, padding: .x(1), background: th.base) { v =>
+                v.col_keyed("left", width: .fixed(38u16), height: .Fill, gap: 1, background: th.base) { v =>
+                    draw_palette_card(s, th, border, focus_target, mut v)
+                    draw_border_selector_card(s, th, border, focus_target, mut v)
+                    draw_motion_card(s, th, border, focus_target, mut v)
+                }
+                v.col_keyed("right", width: .Fill, height: .Fill, gap: 1, background: th.base) { v =>
+                    draw_spinners_card(s, th, sec, border, frame, mut v)
+                    draw_meters_card(th, sec, border, p_main, p_sig, mut v)
+                    draw_callout_card(s, th, sec, motif, mut v)
+                }
+            }
+
+            // Rows 20..23: Divider, event toast, discoverable focus bar, and key hints
+            v.divider(foreground: th.border, border: .Single)
+            tui.kit.toast(mut v, "toast", s.toast_kind, s.toast_msg)
+
+            let (focus_name, focus_keys) = focus_hint_line(focus_target, s.dropdown_open)
+            v.row_keyed("focus_bar", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { v =>
+                v.rich { v =>
+                    v.span("Focus ", pen_style(th.quiet))
+                    v.span("▸ ${focus_name}", pen_bold(th.accent))
+                }
+                v.spacer(.Fill, .fixed(1))
+                v.text(focus_keys, foreground: th.text.foreground, attributes: th.text.attributes)
+            }
+
+            let hints: Vec<tui.kit.KeyHint> = if s.dropdown_open {
+                [
+                    tui.kit.KeyHint { key: "↑/↓", label: "move" },
+                    tui.kit.KeyHint { key: "Enter", label: "confirm" },
+                    tui.kit.KeyHint { key: "Esc", label: "cancel" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+            } else {
+                [
+                    tui.kit.KeyHint { key: "Tab", label: "focus" },
+                    tui.kit.KeyHint { key: "Enter", label: "act" },
+                    tui.kit.KeyHint { key: "←/→", label: "select" },
+                    tui.kit.KeyHint { key: "d", label: "menu" },
+                    tui.kit.KeyHint { key: "p", label: "pause" },
+                    tui.kit.KeyHint { key: "s", label: "speed" },
+                    tui.kit.KeyHint { key: "r", label: "reset" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+            }
+            tui.kit.key_hints(mut v, "hints", hints)
+
+            if s.dropdown_open {
+                draw_palette_overlay(s, th, border, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_palette_card(s: State, th: tui.Theme, border: tui.Border, focus: FocusTarget, mut v: tui.View<Msg>) {
+    let active = (focus is .PaletteDropdown) || s.dropdown_open
+    v.col_keyed(
+        "palette_card",
+        width: .Fill,
+        height: .fixed(5u16),
+        background: th.raised,
+        border: border,
+        border_color: if active { th.border_focus } else { th.border },
+        padding: .x(1),
+    ) { v =>
+        card_header(mut v, th, "PALETTE DROPDOWN", if s.dropdown_open { "[Open]" } else { "[Enter/d]" }, active)
+        let arrow = if s.dropdown_open { "▴" } else { "▾" }
+        let lead = if focus is .PaletteDropdown { "▸ " } else { "  " }
+        action_btn(mut v, th, "palette_dd", "${lead}${s.palette.glyph()} ${s.palette.name()}  ${arrow}", Msg.DropdownOpen, active, true)
+        v.text(s.palette.summary(), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+    }
+}
+
+priv fn draw_border_selector_card(s: State, th: tui.Theme, border: tui.Border, focus: FocusTarget, mut v: tui.View<Msg>) {
+    let is_foc = focus is .BorderSelector
+    let row_bg = if is_foc { th.selected } else { th.sunken }
+    v.col_keyed(
+        "border_card",
+        width: .Fill,
+        height: .fixed(6u16),
+        background: th.raised,
+        border: border,
+        border_color: if is_foc { th.border_focus } else { th.border },
+        padding: .x(1),
+    ) { v =>
+        card_header(mut v, th, "BORDER SELECTOR", "[←/→ · b]", is_foc)
+        v.row_keyed("border_sel", width: .Fill, height: .fixed(1), gap: 1, background: row_bg, padding: .x(1), focusable: true) { v =>
+            v.on_click(Msg.BorderStep { delta: 1i64 })
+            for i in 0..FRAME_COUNT {
+                let fs = frame_from_index(i)
+                let chosen = fs == s.frame_style
+                let mark = if chosen { "●" } else { "○" }
+                let fg = if chosen { th.accent.foreground } else { th.quiet.foreground }
+                v.row_keyed("opt_${i}", height: .fixed(1), background: row_bg) { v =>
+                    v.on_click(Msg.BorderSet { index: i })
+                    v.text("${mark}${fs.short_name()}", foreground: fg, background: row_bg, bold: chosen, underline: chosen && is_foc)
+                }
+            }
+        }
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("Active: ${s.frame_style.name()}", foreground: th.text.foreground, attributes: th.text.attributes, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text(s.frame_style.swatch(), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+        }
+        v.text("Updates all stage cards & popup", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+    }
+}
+
+priv fn draw_motion_card(s: State, th: tui.Theme, border: tui.Border, focus: FocusTarget, mut v: tui.View<Msg>) {
+    let any_foc = focus is .PlayButton | .SpeedButton | .ResetButton
+    v.col_keyed(
+        "motion_card",
+        width: .Fill,
+        height: .Fill,
+        min_height: 5u16,
+        background: th.raised,
+        border: border,
+        border_color: if any_foc { th.border_focus } else { th.border },
+        padding: .x(1),
+    ) { v =>
+        card_header(mut v, th, "MOTION & TEMPO", "[p / s / r]", any_foc)
+        v.row_keyed("motion_btns", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
+            action_btn(mut v, th, "play_btn", if s.paused { "▶ Play" } else { "‖ Pause" }, Msg.TogglePause, focus is .PlayButton)
+            action_btn(mut v, th, "speed_btn", "» ${s.tempo.label()}", Msg.TempoStep { forward: true }, focus is .SpeedButton)
+            action_btn(mut v, th, "reset_btn", "↺ Reset", Msg.ResetMeter, focus is .ResetButton)
+        }
+        let state_lbl = if s.paused { "Paused" } else { "Running" }
+        v.text("State: ${state_lbl} · ${s.tempo.label()} tempo", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+    }
+}
+
+priv fn draw_spinners_card(s: State, th: tui.Theme, sec: tui.InkPen, border: tui.Border, frame: u64, mut v: tui.View<Msg>) {
+    let state_pen = if s.paused { th.warn } else { th.ok }
+    v.col_keyed(
+        "spinners_card",
+        width: .Fill,
+        height: .fixed(6u16),
+        background: th.raised,
+        border: border,
+        border_color: th.border,
+        padding: .x(1),
+    ) { v =>
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("ANIMATED SPINNERS", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.badge(if s.paused { "PAUSED" } else { "LIVE" }, pen_style(state_pen, th.sunken, true))
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Braille), th.accent, "Braille ", "${pad2(frame % 10u64)}/10")
+            spinner_cell(mut v, th, orbit_glyph(frame), sec, "Orbit  ", "0${frame % 6u64}/06")
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+            spinner_cell(mut v, th, tui.kit.spinner_glyph(frame, .Ascii), sec, "ASCII   ", "0${frame % 4u64}/04")
+            spinner_cell(mut v, th, wave_glyph(frame), th.accent, "Wave   ", "${pad2(frame % 14u64)}/14")
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("Pulse", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            v.text(scanner_track(frame, s.palette.glyph()), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text(s.tempo.label(), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+    }
+}
+
+priv fn draw_meters_card(th: tui.Theme, sec: tui.InkPen, border: tui.Border, p_main: u16, p_sig: u16, mut v: tui.View<Msg>) {
+    v.col_keyed(
+        "meters_card",
+        width: .Fill,
+        height: .fixed(6u16),
+        background: th.raised,
+        border: border,
+        border_color: th.border,
+        padding: .x(1),
+    ) { v =>
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("BUILD PIPELINE", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text("${progress_stage_label(p_main)} ${pad3_pct(p_main)}", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+        }
+        v.progress(permille: p_main, foreground: th.accent.foreground, track_color: th.faint.foreground, width: .Fill)
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("Signal Buffer", foreground: th.text.foreground, attributes: th.text.attributes)
+            v.spacer(.Fill, .fixed(1))
+            v.text(pad3_pct(p_sig), foreground: sec.foreground, attributes: sec.attributes, bold: true)
+        }
+        v.progress(permille: p_sig, foreground: sec.foreground, track_color: th.faint.foreground, width: .Fill)
+    }
+}
+
+priv fn draw_callout_card(s: State, th: tui.Theme, sec: tui.InkPen, motif: str, mut v: tui.View<Msg>) {
+    v.col_keyed(
+        "callout_card",
+        width: .Fill,
+        height: .Fill,
+        min_height: 4u16,
+        background: th.raised,
+        border: .LeftThick,
+        border_color: th.accent.foreground,
+        padding: .x(1),
+    ) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.badge("${motif} ${s.palette.short_name()}", pen_style(th.accent, th.selected, true))
+            v.badge(s.frame_style.name(), pen_style(sec, th.sunken))
+            v.badge(s.palette.tone_tag(), pen_style(th.text, th.sunken))
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text("Last: ${s.last_event}", foreground: th.text.foreground, attributes: th.text.attributes)
+        v.text("${motif}──◇──${motif}──◇──${motif}  pkg/tui retained UI", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+    }
+}
+
+priv fn draw_palette_overlay(s: State, th: tui.Theme, border: tui.Border, mut v: tui.View<Msg>) {
+    let cand = palette_from_index(s.dropdown_cursor)
+    // Anchor directly below `palette_dd` (row 4) within the left 38 columns so live widgets stay visible.
+    v.overlay(
+        "palette_overlay",
+        width: .fixed(36u16),
+        height: .fixed(12u16),
+        offset_x: 2i16,
+        offset_y: 5i16,
+        anchor: .Absolute,
+        background: th.overlay,
+        border: border,
+        border_color: th.border_focus,
+        padding: .x(1),
+        backdrop: true,
+        trap_focus: true,
+    ) { v =>
+        v.on_backdrop_click(Msg.DropdownCancel)
+        card_header(mut v, th, "▾ SELECT STUDIO PALETTE", "[Esc]", false)
+        v.divider(foreground: th.border, border: .Single)
+        v.col_keyed("dd_menu", width: .Fill, focusable: true, background: th.overlay) { v =>
+            v.on_click(Msg.DropdownConfirmCursor)
+            for i in 0..PALETTE_COUNT {
+                let p = palette_from_index(i)
+                let is_cur = i == s.dropdown_cursor
+                let is_committed = p == s.palette
+                let row_bg = if is_cur { th.selected } else { th.overlay }
+                let name_fg = if is_cur { th.accent.foreground } else { th.text.foreground }
+                let tag_fg = if is_committed { th.ok.foreground } else { th.quiet.foreground }
+                let mark = if is_cur { "▸" } else { " " }
+                let tag = if is_committed { "✓ active" } else { p.tone_tag() }
+                v.row_keyed("opt_${i}", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1)) { v =>
+                    v.on_click(Msg.DropdownPick { index: i })
+                    v.on_hover(Msg.DropdownHighlight { index: i })
+                    v.rich(width: .Fill, background: row_bg) { v =>
+                        v.span("${mark} ${p.glyph()} ", tui.Style { foreground: name_fg, background: row_bg, bold: is_cur })
+                        v.span(p.name(), tui.Style { foreground: name_fg, background: row_bg, bold: is_cur, underline: is_cur })
+                    }
+                    v.text(tag, foreground: tag_fg, background: row_bg, bold: is_committed)
+                }
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text("Preview: ${cand.preview()}", foreground: th.text.foreground, attributes: th.text.attributes)
+        v.text("↑/↓ move · Enter ok · Esc close", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+    }
+}
