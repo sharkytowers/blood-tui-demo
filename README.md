@@ -10,6 +10,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Procedural Effects Lab (lower-right):** Three seeded, coherent animated effects — **Glyph Rain** (falling trails), **Starfield** (radiating parallax stars), and **Embers & Bursts** (rising sparks + periodic radial fireworks) — synced to Play/Pause and Tempo, varied per launch, and stable across redraws. Cycles via `e` at `80×24`, shows 2 simultaneous panes at medium widths, and displays all 3 live panes together on large terminals (`120×40+`).
 - **Keyboard dropdown (`Palette`):** Anchored focus-trapping `v.overlay` dropping below its trigger within the left 38 columns (`↑`/`↓`, `Enter`, `Esc`, hover/click; `d` + `↑` + `Enter` jumps straight to `Blood Red`). Bottom hints show only active menu keys while open.
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, `b`, or click, updating every card and overlay border live.
+- **Shard Run mini-game (`g` or ribbon badge):** Original full-screen side-scrolling asteroid mining flight with automatic aim-assisted plasma fire, WASD/Arrow steering, textured asteroids and crystal reef spires, forgiving 4-shield cooldowns, shaded ringed planet backdrop (or Blood Moon + bat-winged ship in `Blood Red`), and live mid-flight theme switching across all 8 palettes.
 
 ## Requirements
 
@@ -42,8 +43,27 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 | `b` | Cycle Border selector |
 | `p` | Play / pause spinners, progress meters, and procedural effects |
 | `e` | Cycle / rotate Effects Lab spotlight |
+| `g` | Launch **Shard Run** full-screen flight (or click the ribbon badge) |
 | `s` | Cycle animation tempo (`0.5x`, `1.0x`, `2.0x`) |
 | `r` | Reset primary progress meter to `0%` |
+| `q` / `Ctrl+C` | Quit cleanly and restore terminal |
+
+### Shard Run Objective, Scoring & Controls
+
+Reach `100%` Reef Clearance (`Reef` in the HUD) to clear the meteor reef while keeping at least one of your 4 shields intact (each hit absorbs one shield and grants a `1.8s` invulnerability shimmer). Your mining ship auto-fires rapid plasma bolts with a gentle aim cone (`±2.25` rows); steering to line up targets directly ahead triggers center-line streak bonuses (shown as gold `★+<total>` popups with the bonus included) and clears the reef faster.
+
+- **Small Asteroid (1 HP):** `+100` pts
+- **Crystal Spire (2 HP):** `+180` pts
+- **Large Asteroid (3 HP):** `+250` pts
+- **Aligned Direct Hit Bonus:** `+50` to `+200` extra pts (builds streak up to `×4`)
+
+| Key | Action |
+|---|---|
+| `WASD` / `↑↓←→` | Steer mining ship (auto-fire stays active automatically) |
+| `p` | Pause / resume flight |
+| `t` | Cycle through all 8 gallery themes mid-flight |
+| `r` | Retry / restart flight |
+| `Esc` | Return to gallery (preserving gallery settings) |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
 
 Mouse clicks and hover are supported on buttons, dropdown items, border options, and the effects header.

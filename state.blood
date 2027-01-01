@@ -492,6 +492,13 @@ pub fn EffectKind.label(e: EffectKind, blood_red: bool) -> str {
     }
 }
 
+/// Top-level application screen mode.
+@derive(Copy, std.Eq, std.Show)
+pub enum AppMode {
+    Gallery,
+    ShardRun,
+}
+
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
 @derive(Copy, std.Eq, std.Show)
 pub enum FocusTarget {
@@ -517,6 +524,7 @@ pub fn id_speed_btn() -> tui.Id { id_left().child("motion_card").child("motion_b
 pub fn id_reset_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("reset_btn") }
 pub fn id_dropdown_menu() -> tui.Id { id_root().child("palette_overlay").child("dd_menu") }
 pub fn id_effects_card() -> tui.Id { id_right().child("effects_card") }
+pub fn id_launch_game() -> tui.Id { id_root().child("ribbon").child("launch_game") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -542,6 +550,11 @@ pub enum Msg {
     TempoStep { forward: bool },
     ResetMeter,
     EffectNext,
+    GameEnter,
+    GameExit,
+    GameTogglePause,
+    GameRetry,
+    GameNextTheme,
 }
 
 /// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
@@ -550,6 +563,7 @@ pub const DEFAULT_FX_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
 /// Complete gallery state. Animation phase is stored as accumulated virtual milliseconds up to
 /// `anchor_ns`, keeping `draw_gallery` pure and repeatable across settlement passes.
 pub struct State {
+    pub mode: AppMode = .Gallery,
     pub palette: Palette = .Crimson,
     pub frame_style: FrameStyle = .Rounded,
     pub tempo: Tempo = .Normal,
@@ -562,9 +576,13 @@ pub struct State {
     pub accum_ms: u64 = 0u64,
     pub meter_origin_ms: u64 = 0u64,
     pub toast_kind: tui.kit.ToastKind = .Info,
-    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette, e cycles FX, p play/pause",
+    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette, e cycles FX, g Shard Run",
     pub last_event: str = "Initialized Blood TUI Studio",
     pub focus_target: FocusTarget = .PaletteDropdown,
+    pub last_cols: u16 = 80u16,
+    pub last_rows: u16 = 24u16,
+    pub game_run_seq: u64 = 0u64,
+    pub game: GameState = GameState.new(DEFAULT_FX_SEED),
 }
 
 pub fn State.new(start_ns: u64) -> State {
@@ -764,6 +782,40 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.last_event = "FX -> ${lbl}"
             .Redraw
         },
+        .GameEnter => {
+            s.dropdown_open = false
+            s.game_run_seq += 1u64
+            let (pw, ph) = game_playfield_size(s.last_cols, s.last_rows)
+            s.game = GameState.start(now_ns, s.fx_seed ^ s.game_run_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9u64), pw, ph)
+            s.mode = .ShardRun
+            .Redraw
+        },
+        .GameExit => {
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Shard Run (last score ${s.game.score})"
+            s.last_event = "Shard Run -> ${s.game.score} pts"
+            .Redraw
+        },
+        .GameTogglePause => {
+            if !(s.mode is .ShardRun) || !(s.game.phase is .Playing) { return .None }
+            s.game.paused = !s.game.paused
+            s.game.last_ns = now_ns
+            .Redraw
+        },
+        .GameRetry => {
+            if !(s.mode is .ShardRun) { return .None }
+            s.game_run_seq += 1u64
+            let (pw, ph) = game_playfield_size(s.last_cols, s.last_rows)
+            s.game = GameState.start(now_ns, s.fx_seed ^ s.game_run_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9u64), pw, ph)
+            .Redraw
+        },
+        .GameNextTheme => {
+            if !(s.mode is .ShardRun) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
     }
 }
 
@@ -774,6 +826,31 @@ priv fn is_key(ev: terminal.Event, code: u32) -> bool {
 /// Handles raw keyboard events that were not activated directly by `tui.Runtime.route_event`.
 pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns: u64) -> tui.Action {
     if is_key(ev, 'q') || is_key(ev, 'Q') { return .Quit }
+
+    if s.mode is .ShardRun {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .GameExit, now_ns) }
+        if s.last_cols < MIN_TERM_COLS || s.last_rows < MIN_TERM_ROWS { return .None }
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .GameTogglePause, now_ns) }
+        if is_key(ev, 'r') || is_key(ev, 'R') { return apply_msg(mut s, .GameRetry, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .GameNextTheme, now_ns) }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
+            steer_ship(mut s.game, 0i64, -1i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
+            steer_ship(mut s.game, 0i64, 1i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
+            steer_ship(mut s.game, -1i64, 0i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
+            steer_ship(mut s.game, 1i64, 0i64)
+            return .Redraw
+        }
+        return .None
+    }
 
     if s.dropdown_open {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
@@ -800,6 +877,7 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
         return apply_msg(mut s, .DropdownOpen, now_ns)
     }
 
+    if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .GameEnter, now_ns) }
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }
