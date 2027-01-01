@@ -3,7 +3,22 @@ namespace blood_tui_demo
 
 priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
     let _ = app.draw { mut v =>
-        s.focus_target = classify_focus(v.focused)
+        s.last_cols = v.cols
+        s.last_rows = v.rows
+        if s.mode is .ShardRun {
+            step_game(mut s.game, v.now(), v.cols, v.rows)
+        } else if s.mode is .SignalHunter {
+            step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
+        } else if s.mode is .GraphicsLab {
+            step_lab(mut s.lab, v.now(), v.cols, v.rows)
+        } else if s.mode is .SystemMonitor {
+            s.monitor.last_visible_rows = monitor_visible_rows(v.cols, v.rows)
+            clamp_monitor_selection(mut s.monitor)
+        } else if s.mode is .PaintStudio {
+            paint_sync_viewport(mut s.paint, v.cols, v.rows)
+        } else {
+            s.focus_target = classify_focus(v.focused)
+        }
         draw_gallery(s, mut v)
     }
 }
@@ -589,4 +604,2042 @@ test "mouse click activates dropdown option, border selector, and effects cycle"
     assert s.effect == EffectKind.Starfield
     assert app.contains("FX: NIGHT SKY")
     assert_clean_audit(app)
+
+    // Click ribbon launch badge to enter Shard Run directly
+    let .Some(g_rect) = app.rt.node_rect(id_launch_game()) else { assert false; return }
+    let .Some(g_ix) = app.click(g_rect.x + 1u16, g_rect.y) else { assert false; return }
+    let .Some(g_msg) = app.rt.msg_at(g_ix) else { assert false; return }
+    let _ = apply_msg(mut s, g_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.ShardRun
+    assert app.contains("BLOOD FLIGHT")
+    assert_clean_audit(app)
+}
+
+test "shard run entry, exit, gallery preservation, no background tick, and repeat-render safety" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    s.effect = EffectKind.Starfield
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert app.contains("▶ g Shard Run")
+    assert !app.contains("…")
+
+    // Launch directly into live arena play with 'g': starts near center, empty nuke meter, 3 pulsing portals (0 live hazards)
+    let _ = send_key(mut app, mut s, 'g')
+    assert s.mode == AppMode.ShardRun
+    assert s.game.phase == GamePhase.Playing
+    assert !s.game.paused
+    assert s.game.ship_x16 == 40i64 * FX_SCALE
+    assert s.game.angle == 0i64
+    assert s.game.nuke_ms == 0u64
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 3u64
+    assert app.contains("SHARD RUN")
+    assert app.contains("↑000°")
+    assert app.contains("Nuke ░░░░░░░░")
+    assert !app.contains("NUKE READY")
+    let g_footer = app.row(23u64)
+    assert std.text.contains(g_footer, "WASD/↑↓←→ fly")
+    assert std.text.contains(g_footer, "Auto-fire")
+    assert std.text.contains(g_footer, "Space nuke")
+    assert std.text.contains(g_footer, "p play/pause")
+    assert std.text.contains(g_footer, "q quit")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Score popup (including gold bonus pop) near rightmost columns clamps safely without stalling
+    s.game.pops.push(ScorePop { x: 78i64, y: 5i64, points: 250u64, ttl_ms: 500u64, bonus: true })
+    render_frame(mut app, mut s)
+    assert app.contains("★+250")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Frequent sub-50ms ticks (20ms each) accumulate progress, nuke charge, AND smooth low-speed vertical drift
+    s.game.pops.clear()
+    s.game.portals.clear()
+    s.game.hazards.clear()
+    s.game.hazards.push(Hazard {
+        kind: .RockSmall,
+        x16: 65i64 * FX_SCALE,
+        y16: 6i64 * FX_SCALE,
+        vx16: -4i64,
+        vy16: 2i64,
+        hp: 1u8,
+        max_hp: 1u8,
+        hit_flash_ms: 0u64,
+        style_var: 1u8,
+    })
+    let y_drift0 = s.game.hazards[0u64].y16
+    let prog0 = s.game.progress
+    for _ in 0..40 {
+        app.tick(20_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.progress > prog0
+    assert s.game.nuke_ms == 800u64
+    assert s.game.hazards.len() > 0u64 && s.game.hazards[0u64].y16 > y_drift0
+
+    // Repeated renders at the same timestamp must NOT advance elapsed_ms, nuke_ms, or bolts
+    app.tick(80_000_000u64)
+    render_frame(mut app, mut s)
+    let t1 = s.game.elapsed_ms
+    let n1 = s.game.nuke_ms
+    let bx1 = s.game.bolts.len()
+    render_frame(mut app, mut s)
+    render_frame(mut app, mut s)
+    assert s.game.elapsed_ms == t1
+    assert s.game.nuke_ms == n1
+    assert s.game.bolts.len() == bx1
+
+    // Esc returns cleanly to gallery, preserves settings, and stops game ticks
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.frame_style == FrameStyle.Double
+    assert s.tempo == Tempo.Fast
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("BLOOD WIDGET GALLERY")
+    let frozen_elapsed = s.game.elapsed_ms
+    let frozen_nuke = s.game.nuke_ms
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.elapsed_ms == frozen_elapsed
+    assert s.game.nuke_ms == frozen_nuke
+    assert_clean_audit(app)
+}
+
+test "shard run absolute WASD and arrow directions, curved momentum, turning, circling, and mid-turn fire" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'g')
+    s.game.portals.clear()
+    s.game.hazards.clear()
+
+    // 1. All 8 absolute direction keys (W/A/S/D and arrows) move & rotate to absolute screen directions
+    // regardless of current heading!
+    s.game.angle = 16i64
+    s.game.target_angle = 16i64
+    s.game.ship_x16 = 40i64 * FX_SCALE
+    s.game.ship_y16 = 12i64 * FX_SCALE
+    let _ = send_key(mut app, mut s, 'w') // W from facing South -> moves North & rotates to 000°!
+    for _ in 0..18 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.angle == 0i64
+    assert s.game.ship_y16 < 12i64 * FX_SCALE
+    assert app.contains("↑000°")
+
+    // Tap D from rest -> moves East ~5-9 cols, coasts symmetrically to rest, finishes at 090°
+    s.game.ship_x16 = 20i64 * FX_SCALE
+    s.game.ship_rx16 = 0i64
+    s.game.ship_y16 = 11i64 * FX_SCALE
+    s.game.ship_ry16 = 0i64
+    s.game.ship_vx256 = 0i64
+    s.game.ship_vy256 = 0i64
+    s.game.hold_x_ms = 0u64
+    s.game.hold_y_ms = 0u64
+    let _ = send_key(mut app, mut s, 'd')
+    for _ in 0..35 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    let east_travel_256 = (s.game.ship_x16 * 16i64 + s.game.ship_rx16) - (20i64 * 256i64)
+    assert s.game.angle == 8i64
+    assert s.game.ship_vx256 == 0i64
+    assert east_travel_256 >= 5i64 * 256i64 && east_travel_256 <= 9i64 * 256i64
+
+    // Tap A (and Arrow Left) from rest -> bit-exact symmetric West travel & heading 270°
+    let x_before_west_256 = s.game.ship_x16 * 16i64 + s.game.ship_rx16
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    for _ in 0..35 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    let west_travel_256 = x_before_west_256 - (s.game.ship_x16 * 16i64 + s.game.ship_rx16)
+    assert s.game.angle == 24i64
+    assert s.game.ship_vx256 == 0i64
+    assert west_travel_256 == east_travel_256
+
+    // Tap Arrow Up (North) vs S (South) -> bit-exact symmetric vertical travel ~3-5 rows & headings 000° / 180°
+    s.game.ship_y16 = 12i64 * FX_SCALE
+    s.game.ship_ry16 = 0i64
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    for _ in 0..35 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    let north_travel_256 = (12i64 * 256i64) - (s.game.ship_y16 * 16i64 + s.game.ship_ry16)
+    assert s.game.angle == 0i64
+    assert s.game.ship_vy256 == 0i64
+    assert north_travel_256 >= 3i64 * 256i64 && north_travel_256 <= 5i64 * 256i64
+
+    let y_before_south_256 = s.game.ship_y16 * 16i64 + s.game.ship_ry16
+    let _ = send_key(mut app, mut s, 's')
+    for _ in 0..35 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    let south_travel_256 = (s.game.ship_y16 * 16i64 + s.game.ship_ry16) - y_before_south_256
+    assert s.game.angle == 16i64
+    assert s.game.ship_vy256 == 0i64
+    assert south_travel_256 == north_travel_256
+
+    // Arrow Right & Arrow Down map directly to East (8) and South (16)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    for _ in 0..10 { app.tick(50_000_000u64); step_game(mut s.game, app.now_ns, 80u16, 24u16) }
+    assert s.game.angle == 8i64
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    for _ in 0..10 { app.tick(50_000_000u64); step_game(mut s.game, app.now_ns, 80u16, 24u16) }
+    assert s.game.angle == 16i64
+
+    // 2. Curved arc, immediate lateral momentum blend, 0.40s/90° intermediate headings, mid-turn shots, and engine trail
+    s.game.ship_x16 = 40i64 * FX_SCALE
+    s.game.ship_y16 = 14i64 * FX_SCALE
+    s.game.ship_vx256 = 0i64
+    s.game.ship_vy256 = -120i64 // moving North
+    s.game.angle = 0i64
+    s.game.target_angle = 0i64
+    s.game.last_card_angle = 0i64
+    s.game.roll_boost_ms = 0u64
+    s.game.roll_sense = 0i64
+    s.game.hold_x_ms = 0u64
+    s.game.hold_y_ms = 0u64
+    s.game.bolts.clear()
+    s.game.trail.clear()
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    assert s.game.bolts.len() == 1u64
+    assert s.game.bolts[0u64].vx16 == 0i64 && s.game.bolts[0u64].vy16 < 0i64 // initial straight-Up bolt
+
+    // Press D (East) while flying North: immediate eastward accel while North momentum persists + shortest-arc CW turn!
+    let _ = send_key(mut app, mut s, 'd')
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    assert s.game.ship_vx256 > 0i64 && s.game.ship_vy256 < 0i64 // true curved arc (both vx>0 and vy<0)!
+    assert s.game.angle == 1i64 // smooth 32-step progression, not instant snap!
+
+    let saw_mid_diag_bolt = false
+    for _ in 0..7 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+        for bi in 0..s.game.bolts.len() {
+            let b = s.game.bolts[bi]
+            if b.vx16 > 0i64 && b.vy16 < 0i64 { saw_mid_diag_bolt = true }
+        }
+    }
+    assert s.game.angle == 8i64 // exact 8 ticks (400ms) for 90° turn!
+    assert saw_mid_diag_bolt // mid-turn shots fired cleanly along intermediate NE arc headings!
+    assert s.game.bolts[0u64].vx16 == 0i64 && s.game.bolts[0u64].vy16 < 0i64 // old bolt kept original Up trajectory!
+    assert s.game.trail.len() > 0u64 // fading engine trail emitted along curve!
+
+    // 3. Close perpendicular switch (W then D 50ms later) blends smoothly and NEVER gets stuck diagonally!
+    s.game.angle = 0i64
+    s.game.target_angle = 0i64
+    s.game.hold_x_ms = 0u64
+    s.game.hold_y_ms = 0u64
+    let _ = send_key(mut app, mut s, 'w')
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    let _ = send_key(mut app, mut s, 'd')
+    for _ in 0..14 {
+        app.tick(50_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    assert s.game.angle == 8i64 // finishes cleanly at exact East, not stuck at 45°!
+
+    // 4. Exact 180° reversal remembers prior turn sense (both CW and CCW)
+    // Prior turn was CW (0 -> 8, turn_sense == +1): press A (24) -> reverses CW (8 -> 9)
+    assert s.game.turn_sense == 1i64
+    let _ = send_key(mut app, mut s, 'a')
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    assert s.game.angle == 9i64
+
+    // Turn CCW from 0 -> 24 (turn_sense == -1), then press D (8) -> reverses CCW (24 -> 23)
+    s.game.angle = 0i64
+    s.game.target_angle = 0i64
+    s.game.last_card_angle = 0i64
+    s.game.roll_boost_ms = 0u64
+    s.game.roll_sense = 0i64
+    s.game.hold_x_ms = 0u64
+    s.game.hold_y_ms = 0u64
+    let _ = send_key(mut app, mut s, 'a')
+    for _ in 0..8 { app.tick(50_000_000u64); step_game(mut s.game, app.now_ns, 80u16, 24u16) }
+    assert s.game.angle == 24i64 && s.game.turn_sense == -1i64
+    let _ = send_key(mut app, mut s, 'd')
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    assert s.game.angle == 23i64
+
+    // Mid-reversal course change: starting from North (0), press S (16), wait 200ms (nose now ~4 CW),
+    // then press D (8) -> MUST continue shortest CW arc (4 -> 5 -> 6 -> 7 -> 8), NEVER backspin 300+ deg CCW!
+    let g_rev = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
+    g_rev.portals.clear()
+    let now_r = 0u64
+    let _ = steer_arena(mut g_rev, 0i64, 1i64) // S from North
+    for _ in 0..4 {
+        now_r += 50_000_000u64
+        step_game(mut g_rev, now_r, 80u16, 24u16)
+    }
+    assert g_rev.angle == 4i64
+    let _ = steer_arena(mut g_rev, 1i64, 0i64) // D after 200ms
+    let prev_r = g_rev.angle
+    for _ in 0..6 {
+        now_r += 50_000_000u64
+        step_game(mut g_rev, now_r, 80u16, 24u16)
+        assert g_rev.angle >= prev_r && g_rev.angle <= 8i64 // strictly CW into East, zero backspin!
+        prev_r = g_rev.angle
+    }
+    assert g_rev.angle == 8i64
+
+    // 5. Full 360° circles in BOTH CW (W->D->S->A->W) and CCW (W->A->S->D->W) — normal pace AND
+    // two consecutive rapid rolling circles at 200ms/key and 250ms/key with strictly monotonic heading!
+    s.game.angle = 0i64
+    s.game.target_angle = 0i64
+    s.game.last_card_angle = 0i64
+    s.game.roll_boost_ms = 0u64
+    s.game.roll_sense = 0i64
+    s.game.hold_x_ms = 0u64
+    s.game.hold_y_ms = 0u64
+    let cw_keys: [u32; 4] = ['d', 's', 'a', 'w']
+    let cw_targets: [i64; 4] = [8i64, 16i64, 24i64, 0i64]
+    for k in 0..4 {
+        let _ = send_key(mut app, mut s, cw_keys[k])
+        for _ in 0..10 { app.tick(50_000_000u64); step_game(mut s.game, app.now_ns, 80u16, 24u16) }
+        assert s.game.angle == cw_targets[k]
+    }
+    let ccw_keys: [u32; 4] = ['a', 's', 'd', 'w']
+    let ccw_targets: [i64; 4] = [24i64, 16i64, 8i64, 0i64]
+    for k in 0..4 {
+        let _ = send_key(mut app, mut s, ccw_keys[k])
+        for _ in 0..10 { app.tick(50_000_000u64); step_game(mut s.game, app.now_ns, 80u16, 24u16) }
+        assert s.game.angle == ccw_targets[k]
+    }
+
+    // Two consecutive rapid rolling circles at 200ms/key (4 ticks/key) and 250ms/key (5 ticks/key) both CW & CCW
+    let cadences: [u64; 2] = [4u64, 5u64]
+    for ci in 0..2 {
+        let ticks_per_key = cadences[ci]
+        // CW: D S A W D S A W
+        let g_cw = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
+        g_cw.portals.clear()
+        let now_c = 0u64
+        let prev_a = g_cw.angle
+        let total_cw = 0i64
+        let cw_dx: [i64; 4] = [1i64, 0i64, -1i64, 0i64]
+        let cw_dy: [i64; 4] = [0i64, 1i64, 0i64, -1i64]
+        for step in 0..8 {
+            let _ = steer_arena(mut g_cw, cw_dx[step % 4], cw_dy[step % 4])
+            for _ in 0..ticks_per_key {
+                now_c += 50_000_000u64
+                step_game(mut g_cw, now_c, 80u16, 24u16)
+                let d_cw = ((g_cw.angle - prev_a) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+                assert d_cw <= 4i64 // strictly monotonic CW (never jumps backward!)
+                total_cw += d_cw
+                prev_a = g_cw.angle
+            }
+        }
+        for _ in 0..8 {
+            now_c += 50_000_000u64
+            step_game(mut g_cw, now_c, 80u16, 24u16)
+            let d_cw = ((g_cw.angle - prev_a) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+            assert d_cw <= 4i64
+            total_cw += d_cw
+            prev_a = g_cw.angle
+        }
+        assert g_cw.angle == 0i64 // settles at exact final target W (000°)
+        assert total_cw == 64i64 // exact two full 360° CW revolutions!
+
+        // CCW: A S D W A S D W
+        let g_ccw = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
+        g_ccw.portals.clear()
+        let now_cc = 0u64
+        let prev_ac = g_ccw.angle
+        let total_ccw = 0i64
+        let ccw_dx: [i64; 4] = [-1i64, 0i64, 1i64, 0i64]
+        let ccw_dy: [i64; 4] = [0i64, 1i64, 0i64, -1i64]
+        for step in 0..8 {
+            let _ = steer_arena(mut g_ccw, ccw_dx[step % 4], ccw_dy[step % 4])
+            for _ in 0..ticks_per_key {
+                now_cc += 50_000_000u64
+                step_game(mut g_ccw, now_cc, 80u16, 24u16)
+                let d_ccw = ((prev_ac - g_ccw.angle) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+                assert d_ccw <= 4i64 // strictly monotonic CCW (never jumps backward!)
+                total_ccw += d_ccw
+                prev_ac = g_ccw.angle
+            }
+        }
+        for _ in 0..8 {
+            now_cc += 50_000_000u64
+            step_game(mut g_ccw, now_cc, 80u16, 24u16)
+            let d_ccw = ((prev_ac - g_ccw.angle) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+            assert d_ccw <= 4i64
+            total_ccw += d_ccw
+            prev_ac = g_ccw.angle
+        }
+        assert g_ccw.angle == 0i64 // settles at exact final target W (000°)
+        assert total_ccw == 64i64 // exact two full 360° CCW revolutions!
+    }
+
+    // 6. Repeat-rate stability: 50Hz key spam vs 5Hz slow repeat produce IDENTICAL velocity & course (no spam boost, no spin!)
+    let g_spam = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
+    let g_slow = GameState.start(0u64, DEFAULT_FX_SEED, 80u16, 22u16)
+    g_spam.portals.clear()
+    g_slow.portals.clear()
+    let t_ns = 0u64
+    for step in 0..30 {
+        let _ = steer_arena(mut g_spam, 1i64, 0i64) // every 20ms (50Hz spam!)
+        if (step % 10) == 0 {
+            let _ = steer_arena(mut g_slow, 1i64, 0i64) // every 200ms (5Hz slow repeat!)
+        }
+        t_ns += 20_000_000u64
+        step_game(mut g_spam, t_ns, 80u16, 24u16)
+        step_game(mut g_slow, t_ns, 80u16, 24u16)
+    }
+    assert g_spam.ship_vx256 == g_slow.ship_vx256
+    assert g_spam.ship_x16 == g_slow.ship_x16
+    assert g_spam.angle == 8i64 && g_slow.angle == 8i64
+
+    // 7. Arena edge wraparound across top & right edges
+    s.game.ship_y16 = 2i64
+    s.game.ship_ry16 = 0i64
+    s.game.ship_vy256 = -128i64
+    app.tick(50_000_000u64)
+    step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    assert s.game.ship_y16 > (s.game.play_h.to_i64() / 2i64) * FX_SCALE
+
+    s.game.ship_x16 = (s.game.play_w.to_i64() * FX_SCALE) - 2i64
+    s.game.ship_rx16 = 0i64
+    s.game.ship_vx256 = 160i64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.ship_x16 < (s.game.play_w.to_i64() / 2i64) * FX_SCALE
+    assert_clean_audit(app)
+}
+
+test "shard run portal telegraph to convergence, threat types, multi-HP, and 10s space nuke" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'g')
+
+    // 1. Initial 3 arrivals MUST telegraph as pulsing portals first (0 live hazards) with all 3 threat families
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 3u64
+    let p_alien_x = s.game.portals[0u64].x16
+    let p_alien_y = s.game.portals[0u64].y16
+    assert s.game.portals[0u64].kind == HazardKind.AlienShip
+    assert s.game.portals[1u64].kind == HazardKind.RockSmall
+    assert s.game.portals[2u64].kind == HazardKind.Debris
+    // Fair threat speeds: well below plasma bolt speed (19/11), with non-zero diagonal components,
+    // and lower-right rock portal kept well clear of upper-right planet (py ~ 22%)!
+    assert s.game.portals[1u64].y16 > (s.game.play_h.to_i64() / 2i64) * FX_SCALE
+    assert s.game.portals[1u64].vx16 < 0i64 && s.game.portals[1u64].vx16 >= -10i64
+    assert s.game.portals[1u64].vy16 < 0i64 && s.game.portals[1u64].vy16 >= -6i64
+    assert s.game.portals[2u64].vx16 > 0i64 && s.game.portals[2u64].vx16 <= 10i64
+    assert s.game.portals[2u64].vy16 < 0i64 && s.game.portals[2u64].vy16 >= -6i64
+
+    // Portal placed right on the ship deals ZERO damage while warning
+    s.game.portals.push(Portal {
+        kind: .RockSmall,
+        x16: s.game.ship_x16,
+        y16: s.game.ship_y16,
+        vx16: 0i64,
+        vy16: 0i64,
+        ttl_ms: 600u64,
+        style_var: 0u8,
+    })
+    for _ in 0..4 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.shields == START_SHIELDS
+    let _ = s.game.portals.pop()? // remove synthetic overlap portal before materialization
+
+    // Prevent auto-fire from destroying the top alien before we inspect materialization & convergence
+    s.game.angle = 16i64 // face Down while portals materialize
+    s.game.target_angle = 16i64
+    for _ in 0..22 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    // All 3 initial portals materialized into AlienShip, RockSmall, and Debris and converged inward!
+    let saw_alien = false
+    let saw_rock = false
+    let saw_debris = false
+    for i in 0..s.game.hazards.len() {
+        let h = s.game.hazards[i]
+        if h.kind is .AlienShip {
+            saw_alien = true
+            assert h.y16 > p_alien_y // converged downward from above!
+            assert h.max_hp == 2u8
+        } else if h.kind is .RockSmall {
+            saw_rock = true
+            assert h.x16 < (s.game.play_w.to_i64() * 82i64 / 100i64) * FX_SCALE
+        } else if h.kind is .Debris {
+            saw_debris = true
+            assert h.y16 < (s.game.play_h.to_i64() * 80i64 / 100i64) * FX_SCALE // converged upward from below!
+        }
+    }
+    assert saw_alien && saw_rock && saw_debris && p_alien_x == s.game.ship_x16
+
+    // 2. Multi-HP check: RockLarge takes 3 hits to destroy and awards +250 pts
+    s.game.hazards.clear()
+    s.game.portals.clear()
+    s.game.bolts.clear()
+    s.game.score = 0u64
+    s.game.angle = 8i64 // Right
+    s.game.target_angle = 8i64
+    s.game.ship_x16 = 20i64 * FX_SCALE
+    s.game.ship_y16 = 11i64 * FX_SCALE
+    s.game.hazards.push(Hazard {
+        kind: .RockLarge,
+        x16: 30i64 * FX_SCALE,
+        y16: 11i64 * FX_SCALE,
+        vx16: 0i64,
+        vy16: 0i64,
+        hp: 3u8,
+        max_hp: 3u8,
+        hit_flash_ms: 0u64,
+        style_var: 2u8,
+    })
+    // Fire exactly 1 bolt -> drops HP 3 -> 2 (survives!)
+    s.game.fire_cd_ms = 0u64
+    app.tick(50_000_000u64)
+    render_frame(mut app, mut s)
+    for _ in 0..4 {
+        s.game.fire_cd_ms = 999u64
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.hazards.len() == 1u64 && s.game.hazards[0u64].hp == 2u8
+    // Fire remaining hits -> destroys RockLarge and scores +250
+    s.game.fire_cd_ms = 0u64
+    for _ in 0..16 {
+        app.tick(50_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.game.score >= 250u64
+
+    // 3. Space Nuke: empty on start/retry, exact 10s charge, early Space does nothing (no queue),
+    // clears all live hazards (incl. multi-HP) + pending portals, resets empty, freezes on pause/undersize, reusable!
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_count == 0u64
+    assert !app.contains("NUKE READY")
+
+    // Advance 9.90s active play including fractional-ms intervals (300 x 3.333333ms = exact 1000ms, no lost drift!)
+    s.game.portals.clear()
+    s.game.hazards.clear()
+    for _ in 0..300 {
+        s.game.invuln_ms = 500u64
+        app.tick(3_333_334u64) // 300 x 3.333334ms = 1_000_000_200ns -> exact 1000ms!
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    assert s.game.nuke_ms == 1000u64
+    for _ in 0..89 {
+        s.game.invuln_ms = 500u64
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == 9900u64
+    assert !app.contains("NUKE READY")
+
+    // Seed multi-HP RockLarge, AlienShip, and pending Portal; press Space BEFORE 10s -> does NOTHING, no queue!
+    s.game.hazards.clear()
+    s.game.portals.clear()
+    s.game.hazards.push(Hazard {
+        kind: .RockLarge,
+        x16: 64i64 * FX_SCALE,
+        y16: 18i64 * FX_SCALE,
+        vx16: 0i64,
+        vy16: 0i64,
+        hp: 3u8,
+        max_hp: 3u8,
+        hit_flash_ms: 0u64,
+        style_var: 0u8,
+    })
+    s.game.hazards.push(Hazard {
+        kind: .AlienShip,
+        x16: 14i64 * FX_SCALE,
+        y16: 18i64 * FX_SCALE,
+        vx16: 0i64,
+        vy16: 0i64,
+        hp: 2u8,
+        max_hp: 2u8,
+        hit_flash_ms: 0u64,
+        style_var: 1u8,
+    })
+    s.game.portals.push(Portal {
+        kind: .Debris,
+        x16: 16i64 * FX_SCALE,
+        y16: 4i64 * FX_SCALE,
+        vx16: 2i64,
+        vy16: 1i64,
+        ttl_ms: 900u64,
+        style_var: 2u8,
+    })
+    let early_act = send_key(mut app, mut s, ' ')
+    assert early_act == tui.Action.None
+    assert s.game.nuke_count == 0u64
+    assert s.game.hazards.len() == 2u64
+    assert s.game.portals.len() == 1u64
+
+    // Final 100ms reaches EXACTLY 10_000ms -> literal "NUKE READY" appears and no queued nuke auto-fired
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == NUKE_CHARGE_MS
+    assert s.game.nuke_count == 0u64
+    assert app.contains("NUKE READY")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Press Space NOW -> destroys ALL hazards (incl. 3-HP RockLarge & 2-HP AlienShip) AND cancels all pending portals!
+    let score_before_nuke = s.game.score
+    let nuke_act = send_key(mut app, mut s, ' ')
+    assert nuke_act == tui.Action.Redraw
+    assert s.game.nuke_count == 1u64
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_wave_ms > 0u64
+    assert s.game.hazards.len() == 0u64
+    assert s.game.portals.len() == 0u64
+    assert s.game.score >= score_before_nuke + 470u64
+    assert !app.contains("NUKE READY")
+    assert app.contains("Nuke ░░░░░░░░")
+    assert_clean_audit(app)
+
+    // Nuke charge freezes while paused AND while undersized
+    let _ = send_key(mut app, mut s, 'p')
+    for _ in 0..20 {
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    assert s.game.nuke_ms == 0u64
+    let _ = send_key(mut app, mut s, 'p')
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    for _ in 0..20 {
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 36u16, 12u16)
+    }
+    assert s.game.nuke_ms == 0u64
+
+    // Resize back to 80x24 and recharge a SECOND nuke for reuse!
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    for _ in 0..100 {
+        s.game.invuln_ms = 500u64
+        s.game.hazards.clear()
+        s.game.portals.clear()
+        app.tick(100_000_000u64)
+        step_game(mut s.game, app.now_ns, 80u16, 24u16)
+    }
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == NUKE_CHARGE_MS
+    assert app.contains("NUKE READY")
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.game.nuke_count == 2u64
+    assert s.game.nuke_ms == 0u64
+
+    // Retry resets nuke charge & count to 0
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.game.nuke_ms == 0u64
+    assert s.game.nuke_count == 0u64
+    assert !app.contains("NUKE READY")
+}
+
+test "shard run shields, hit cooldown, pause, victory, game over, retry, themes, and sizes" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'g')
+    assert s.game.shields == START_SHIELDS
+
+    // Collision absorbs 1 shield and grants invulnerability cooldown against immediate follow-up hit
+    s.game.hazards.push(Hazard {
+        kind: .RockSmall,
+        x16: s.game.ship_x16 + 8i64,
+        y16: s.game.ship_y16,
+        vx16: -4i64,
+        vy16: 0i64,
+        hp: 1u8,
+        max_hp: 1u8,
+        hit_flash_ms: 0u64,
+        style_var: 0u8,
+    })
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.shields == START_SHIELDS - 1u8
+    assert s.game.invuln_ms > 0u64
+
+    // Second immediate collision while shielded does NOT remove another shield
+    s.game.hazards.push(Hazard {
+        kind: .RockSmall,
+        x16: s.game.ship_x16 + 4i64,
+        y16: s.game.ship_y16,
+        vx16: -4i64,
+        vy16: 0i64,
+        hp: 1u8,
+        max_hp: 1u8,
+        hit_flash_ms: 0u64,
+        style_var: 0u8,
+    })
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.shields == START_SHIELDS - 1u8
+
+    // Pause freezes game time, ignores Space (must NOT unpause!), and shows clean overlay at 80x24
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.game.paused
+    assert app.contains("FLIGHT PAUSED")
+    assert app.contains("▶ Resume [p]")
+    assert app.contains("↺ Retry [r]")
+    assert app.contains("Esc Back")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    let paused_ms = s.game.elapsed_ms
+    let _ = send_key(mut app, mut s, ' ') // Space while paused must NOT unpause or activate Resume!
+    assert s.game.paused
+    assert app.contains("FLIGHT PAUSED")
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.elapsed_ms == paused_ms
+    let _ = send_key(mut app, mut s, 'p')
+    assert !s.game.paused
+
+    // Trigger Victory state (nuke freezes on end, Space must NOT restart!) and verify overlay + retry ('r')
+    s.game.progress = REEF_GOAL
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.phase == GamePhase.Victory
+    assert app.contains("ARENA CLEARED!")
+    let _ = send_key(mut app, mut s, ' ') // Space on end overlay must NOT activate Retry!
+    assert s.game.phase == GamePhase.Victory
+    let end_nuke = s.game.nuke_ms
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.nuke_ms == end_nuke
+    assert_clean_audit(app)
+
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.game.phase == GamePhase.Playing
+    assert s.game.shields == START_SHIELDS
+    assert s.game.score == 0u64
+    assert s.game.progress == 0u64
+    assert s.game.nuke_ms == 0u64
+
+    // Trigger GameOver when final shield is lost
+    s.game.shields = 1u8
+    s.game.invuln_ms = 0u64
+    s.game.hazards.push(Hazard {
+        kind: .RockLarge,
+        x16: s.game.ship_x16 + 4i64,
+        y16: s.game.ship_y16,
+        vx16: -4i64,
+        vy16: 0i64,
+        hp: 3u8,
+        max_hp: 3u8,
+        hit_flash_ms: 0u64,
+        style_var: 0u8,
+    })
+    app.tick(60_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.game.phase == GamePhase.GameOver
+    assert app.contains("SHIELDS DEPLETED")
+    assert_clean_audit(app)
+
+    // Retry and cycle all 8 themes mid-flight with 't', checking Blood Red flavor & audits across rotations
+    let _ = send_key(mut app, mut s, 'r')
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert_clean_audit(app)
+        assert !app.contains("…")
+    }
+    s.palette = Palette.BloodRed
+    for oct in 0..8 {
+        s.game.angle = (oct * 4u64).to_i64()
+        render_frame(mut app, mut s)
+        assert app.contains("BLOOD FLIGHT")
+        assert app.contains("♥")
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+
+    // Monochrome 80x24, large 120x40 (showing full Arena footer + Space nuke), and tiny 36x12 fallback
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.game.play_w == 120u16
+    assert s.game.play_h == 38u16
+    let wide_footer = app.row(39u64)
+    assert std.text.contains(wide_footer, "Space nuke")
+    assert std.text.contains(wide_footer, "Auto-fire ON")
+    assert std.text.contains(wide_footer, "p play/pause")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 36x12 replaces flight UI with clean centered notice, freezes sim/input, and preserves ship position
+    s.game.ship_x16 = 50i64 * FX_SCALE
+    s.game.ship_y16 = 18i64 * FX_SCALE
+    let saved_x = s.game.ship_x16
+    let saved_y = s.game.ship_y16
+    let saved_ms = s.game.elapsed_ms
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 44x16+")
+    assert app.contains("Esc gallery · q quit")
+    assert !app.contains("Shields ")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.tick(1_000_000_000u64)
+    let _ = send_key(mut app, mut s, 'w') // flight keys ignored while undersized
+    render_frame(mut app, mut s)
+    assert s.game.elapsed_ms == saved_ms
+    assert s.game.ship_x16 == saved_x
+    assert s.game.ship_y16 == saved_y
+
+    // Resizing back to 120x40 restores flight cleanly at preserved coordinates
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.game.ship_x16 == saved_x
+    assert s.game.ship_y16 == saved_y
+    assert app.contains("BLOOD FLIGHT")
+    assert_clean_audit(app)
+
+    // q quits cleanly from Shard Run
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+test "signal hunter entry, ribbon click, tuning, bandwidth selectivity, seek, pause, and return" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    s.effect = EffectKind.Starfield
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Both gallery launch badges fit cleanly alongside Blood Red's bat emblem at 80x24
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // 'f' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'f')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge launches Signal Hunter directly
+    let .Some(f_rect) = app.rt.node_rect(id_launch_signal()) else { assert false; return }
+    let .Some(f_ix) = app.click(f_rect.x + 1u16, f_rect.y) else { assert false; return }
+    let .Some(f_msg) = app.rt.msg_at(f_ix) else { assert false; return }
+    let _ = apply_msg(mut s, f_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.SignalHunter
+    assert app.contains("SIGNAL HUNTER")
+    assert app.contains("WATERFALL")
+    assert app.contains("OSCILLOSCOPE")
+    assert app.contains("AZIMUTH RADAR")
+    assert app.contains("INTERCEPT LOG")
+    assert app.contains("Found 0/5")
+    // Frequency scale labels align with ticks and radar shows single W/E (never WW/EE)
+    assert app.contains("140") && app.contains("142") && app.contains("144") && app.contains("146") && app.contains("148")
+    assert !app.contains("WW") && !app.contains("EE")
+    let sig_footer = app.row(23u64)
+    assert std.text.contains(sig_footer, "←/→ tune")
+    assert std.text.contains(sig_footer, "↑/↓ bw")
+    assert std.text.contains(sig_footer, "Space seek")
+    assert std.text.contains(sig_footer, "p play/pause")
+    assert std.text.contains(sig_footer, "q quit")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Starts tantalizingly close (0.30 MHz left) to Beacon #0; tuning right 3 steps hits dead-center!
+    let b0_freq = s.signal.beacons[0u64].freq
+    assert s.signal.tuner_freq == b0_freq - 30i64
+    let (_, q_before, _, _) = signal_reception(s.signal)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.signal.tuner_freq == b0_freq
+    let (_, q_center, _, _) = signal_reception(s.signal)
+    assert q_center > q_before && q_center >= 90u64
+    assert app.contains(format_mhz(b0_freq))
+
+    // Bandwidth adjustment visibly affects reception quality on an RFI-adjacent beacon (Beacon #2)
+    s.signal.tuner_freq = s.signal.beacons[2u64].freq
+    s.signal.bw_idx = 4u8 // panoramic wide admits RFI + static floor
+    render_frame(mut app, mut s)
+    let (_, q_wide, _, rfi_wide) = signal_reception(s.signal)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN) // narrow to bw_idx = 1 (±0.35 MHz)
+    assert s.signal.bw_idx == 1u8
+    let (_, q_narrow, _, rfi_narrow) = signal_reception(s.signal)
+    assert q_narrow > q_wide
+    assert rfi_narrow < rfi_wide
+    assert app.contains("±0.35")
+
+    // Space seek jumps to next undiscovered peak without flooding log on repeat
+    s.signal.tuner_freq = FREQ_MIN
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq
+    let logs_after_seek = s.signal.logs.len()
+    let _ = send_key(mut app, mut s, ' ') // advances to Beacon #1
+    assert s.signal.tuner_freq == s.signal.beacons[1u64].freq
+    assert s.signal.logs.len() == logs_after_seek + 1u64
+
+    // Pause freezes elapsed_ms, lock progress, and rendered console cleanly across redraws
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.signal.paused
+    assert app.contains("PAUSED")
+    let snap_paused = app.text()
+    let paused_ms = s.signal.elapsed_ms
+    let paused_lock = s.signal.beacons[1u64].lock_ms
+    app.tick(2_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == paused_ms
+    assert s.signal.beacons[1u64].lock_ms == paused_lock
+    assert app.text() == snap_paused
+    let _ = send_key(mut app, mut s, 'p')
+    assert !s.signal.paused
+
+    // Repeat render at identical timestamp must NOT advance Signal Hunter time
+    let t_same = s.signal.elapsed_ms
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == t_same
+
+    // Esc returns cleanly to gallery, preserves gallery settings, and halts Signal Hunter ticks
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.frame_style == FrameStyle.Double
+    assert s.tempo == Tempo.Fast
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("BLOOD WIDGET GALLERY")
+    let frozen_ms = s.signal.elapsed_ms
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == frozen_ms
+    assert_clean_audit(app)
+
+    // Keyboard 'f' launches Signal Hunter too
+    let _ = send_key(mut app, mut s, 'f')
+    assert s.mode == AppMode.SignalHunter
+    assert_clean_audit(app)
+}
+
+test "signal hunter gradual descrambling, single lock logging, full completion, revisit, and reset" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'f')
+
+    // Tune straight onto Beacon #0 and advance partially (~500ms) -> partial lock & partial descramble
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq
+    for _ in 0..5 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert !s.signal.beacons[0u64].discovered
+    assert s.signal.beacons[0u64].lock_ms > 0u64 && s.signal.beacons[0u64].lock_ms < SIG_LOCK_MS
+    let raw0 = station_transmission(s.palette, 0u64)
+    let partial0 = descramble_message(raw0, 0u64, 50u64, 1u64)
+    let static0 = descramble_message(raw0, 0u64, 0u64, 1u64)
+    assert partial0 != static0 && partial0 != raw0
+    assert descramble_message(raw0, 0u64, 100u64, 1u64) == raw0
+
+    // Finish locking Beacon #0 -> logs ONCE, displays LOCKED, no duplicate log on continued dwell or revisit
+    for _ in 0..16 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.signal.beacons[0u64].discovered
+    assert discovered_count(s.signal) == 1u64
+    assert app.contains("LOCKED ✦")
+    assert !app.contains("…")
+    let logs_at_lock1 = s.signal.logs.len()
+    for _ in 0..15 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.signal.logs.len() == logs_at_lock1 // zero log flooding while dwelling on locked carrier!
+
+    // Tune away and revisit Beacon #0 -> still discovered, crisp message, zero duplicate lock log
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.logs.len() == logs_at_lock1
+    assert app.contains("✦ DECODED")
+
+    // Seek & lock the remaining 4 beacons to complete the full 5-signal set
+    for _ in 0..4 {
+        let _ = send_key(mut app, mut s, ' ')
+        for _ in 0..22 {
+            app.tick(100_000_000u64)
+            step_signal(mut s.signal, s.palette, app.now_ns, 80u16, 24u16)
+        }
+    }
+    render_frame(mut app, mut s)
+    assert discovered_count(s.signal) == SIG_COUNT
+    assert s.signal.all_logged
+    assert app.contains("Found 5/5")
+    assert app.contains("ALL 5 CATALOGED!")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Space still cycles discovered beacons to revisit once all 5 are logged
+    let f_done = s.signal.tuner_freq
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq != f_done
+
+    // 'r' starts a fresh hunt: resets discoveries to 0/5 and begins close to new Beacon #0
+    let seq_before = s.signal.hunt_seq
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.signal.hunt_seq == seq_before + 1u64
+    assert discovered_count(s.signal) == 0u64
+    assert !s.signal.all_logged
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq - 30i64
+    assert app.contains("Found 0/5")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+}
+
+test "signal hunter themes, mono, 80x24, 120x40, undersized freeze/restore, and clean quit" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'f')
+
+    // Cycle all 8 themes live via 't' with zero ellipses and clean audit
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+
+    // Verify themed observatories & atmospheric transmissions for Aurora Ice, Neon Dusk, and Blood Red
+    let _ = send_key(mut app, mut s, ' ')
+    for _ in 0..22 {
+        app.tick(100_000_000u64)
+        step_signal(mut s.signal, s.palette, app.now_ns, 80u16, 24u16)
+    }
+    s.palette = Palette.AuroraIce
+    render_frame(mut app, mut s)
+    assert app.contains("POLAR ARRAY")
+    assert app.contains("ICE-01")
+    assert app.contains("Ice shelf calving")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.NeonDusk
+    render_frame(mut app, mut s)
+    assert app.contains("NEON INTERCEPT")
+    assert app.contains("KOWLOON-3")
+    assert app.contains("Rain-slick rooftops")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("GHOST FREQUENCY")
+    assert app.contains("CRYPT-01")
+    assert app.contains("Do not blow out the candle")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Monochrome 80x24 passes all audits
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Large 120x40 expands waterfall/scope/radar/log + station catalog & telemetry bar cleanly
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("GHOST FREQUENCY")
+    assert app.contains("MOD ")
+    assert app.contains("UNKNOWN")
+    assert app.contains("tune freq")
+    assert app.contains("140") && app.contains("141") && app.contains("144") && app.contains("147") && app.contains("148")
+    assert !app.contains("WW") && !app.contains("EE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 36x12 shows clean centered notice, freezes sim & tuning, preserves tuner_freq, and restores cleanly
+    let saved_freq = s.signal.tuner_freq
+    let saved_ms = s.signal.elapsed_ms
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 64x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !app.contains("WATERFALL")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.tick(1_000_000_000u64)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT) // tuning ignored while undersized
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == saved_ms
+    assert s.signal.tuner_freq == saved_freq
+
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.signal.tuner_freq == saved_freq
+    assert app.contains("GHOST FREQUENCY")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Theme switched inside Signal Hunter carries back to gallery cleanly, and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.palette == Palette.BloodRed
+    assert app.contains("BLOOD COVEN GALLERY")
+    assert app.contains("◎ f Signal Hunter")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    let _ = send_key(mut app, mut s, 'f')
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+/// Hashes both glyphs (`next_a`) and packed fg/bg colors (`next_b`) across `(x, y, w, h)`
+/// and counts unique color pairs to verify multicolored rendering and real visual motion.
+priv fn inspect_canvas_region(app: tui.TestApp<Msg>, x: u16, y: u16, w: u16, h: u16) -> (u64, u64) {
+    let g = app.rt.grid
+    let hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    let seen = Vec.with_capacity<u64>(64u64)
+    for dy in 0..h.to_u64() {
+        let row = y.to_u64() + dy
+        if row >= g.rows { break }
+        let base = row * g.cols
+        for dx in 0..w.to_u64() {
+            let col = x.to_u64() + dx
+            if col >= g.cols { break }
+            let a = g.next_a.get(base + col)
+            let b = g.next_b.get(base + col)
+            hash = splitmix64(hash ^ a ^ b.wrapping_mul(0x9E37_79B9u64))
+            if seen.len() < 64u64 {
+                let found = false
+                for i in 0..seen.len() {
+                    if seen[i] == b { found = true; break }
+                }
+                if !found { seen.push(b) }
+            }
+        }
+    }
+    (hash, seen.len())
+}
+
+test "3d graphics lab entry, ribbon click, all 6 scenes, motion, and controls" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    s.effect = EffectKind.Starfield
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All three launcher badges fit cleanly at 80x24 even in Blood Red with bat emblem
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // '3' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, '3')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters 3D Graphics Lab directly on 1/6 MOUNTAINS
+    let .Some(l_rect) = app.rt.node_rect(id_launch_lab()) else { assert false; return }
+    let .Some(l_ix) = app.click(l_rect.x + 1u16, l_rect.y) else { assert false; return }
+    let .Some(l_msg) = app.rt.msg_at(l_ix) else { assert false; return }
+    let _ = apply_msg(mut s, l_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.GraphicsLab
+    assert s.lab.scene == LabScene.Mountains
+    assert app.contains("3D GRAPHICS LAB")
+    assert app.contains("1/6 MOUNTAINS")
+    let lab_footer = app.row(23u64)
+    assert std.text.contains(lab_footer, "1-6 scene")
+    assert std.text.contains(lab_footer, "←↑↓→ orbit")
+    assert std.text.contains(lab_footer, "+/- zoom")
+    assert std.text.contains(lab_footer, "p play/pause")
+    assert std.text.contains(lab_footer, "q quit")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify all 6 scenes render cleanly, switch via 1-6 and [/], and visibly animate over time
+    let scene_keys: [u32; 6] = ['1', '2', '3', '4', '5', '6']
+    let scene_labels: [str; 6] = [
+        "1/6 MOUNTAINS",
+        "2/6 CUBE",
+        "3/6 SPHERE",
+        "4/6 TORUS",
+        "5/6 WAVE SURFACE",
+        "6/6 GLOBE",
+    ]
+    for i in 0..6u64 {
+        let _ = send_key(mut app, mut s, scene_keys[i])
+        assert app.contains(scene_labels[i])
+        assert !app.contains("…")
+        assert_clean_audit(app)
+        let (h0, colors0) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+        if i == 0u64 {
+            // Procedural multicolored mountains: rich elevation, lighting, sky, and horizon palette
+            assert colors0 >= 32u64
+        } else if i == 5u64 {
+            // Illuminated globe: continents, ocean, ice, terminator, limb halo
+            assert colors0 >= 20u64
+        } else {
+            // Braille wireframes must paint visible sub-cell dots
+            let area = capture_grid_area(app, 0u16, 1u16, 80u16, 22u16)
+            assert std.text.len(area) > 0u64
+            assert colors0 >= 3u64
+        }
+        // Advance 360ms -> real animated motion changes rendered canvas
+        for _ in 0..4 {
+            app.tick(90_000_000u64)
+            step_lab(mut s.lab, app.now_ns, 80u16, 24u16)
+        }
+        render_frame(mut app, mut s)
+        let (h1, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+        assert h1 != h0
+    }
+
+    // Next/previous scene cycling wraps cleanly (6 -> 1 -> 6)
+    let _ = send_key(mut app, mut s, ']')
+    assert s.lab.scene == LabScene.Mountains
+    let _ = send_key(mut app, mut s, '[')
+    assert s.lab.scene == LabScene.Globe
+    let _ = send_key(mut app, mut s, '1')
+    assert s.lab.scene == LabScene.Mountains
+
+    // Orbiting left across the 0° -> 350° seam keeps the sun/moon continuously in frame
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    assert s.lab.yaw_deg == 350i64
+    let saw_sun_at_350 = false
+    for r in 2u64..11u64 {
+        let base = r * app.rt.grid.cols
+        for col in 50u64..66u64 {
+            match terminal.unpack_fg(app.rt.grid.next_b.get(base + col)) {
+                .Rgb { r: cr, g: cg, b: cb } => {
+                    if cr >= 245u8 && cg >= 210u8 && cb >= 140u8 { saw_sun_at_350 = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    assert saw_sun_at_350
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.lab.yaw_deg == 0i64
+
+    // Pause freezes scene time, yet camera yaw/pitch/zoom and scene switching remain active!
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.lab.paused
+    assert app.contains("PAUSED")
+    let paused_ms = s.lab.elapsed_ms
+    let (hp0, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == paused_ms
+    let (hp1, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert hp1 == hp0
+
+    // Orbit yaw/pitch and zoom while paused visibly update camera readouts & rendered projection
+    let yaw0 = s.lab.yaw_deg
+    let pitch0 = s.lab.pitch_deg
+    let zoom0 = s.lab.zoom_pct
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_UP)
+    let _ = send_key(mut app, mut s, '+')
+    assert s.lab.yaw_deg == (yaw0 + 10i64) % 360i64
+    assert s.lab.pitch_deg == pitch0 + 6i64
+    assert s.lab.zoom_pct == zoom0 + 12i64
+    assert s.lab.elapsed_ms == paused_ms
+    let (hp2, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert hp2 != hp0
+
+    // Scene switching works while paused too (preserves paused state)
+    let _ = send_key(mut app, mut s, '2')
+    assert s.lab.scene == LabScene.Cube && s.lab.paused
+
+    // Bounded zoom and pitch clamp cleanly through keyboard event routing
+    let ev_plus = terminal.Event.Key { code: '+', mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_minus = terminal.Event.Key { code: '-', mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    let ev_down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    for _ in 0..20 { let _ = handle_event(mut s, ev_plus, s.focus_target, app.now_ns) }
+    assert s.lab.zoom_pct == LAB_ZOOM_MAX
+    for _ in 0..25 { let _ = handle_event(mut s, ev_minus, s.focus_target, app.now_ns) }
+    assert s.lab.zoom_pct == LAB_ZOOM_MIN
+    for _ in 0..30 { let _ = handle_event(mut s, ev_up, s.focus_target, app.now_ns) }
+    assert s.lab.pitch_deg == LAB_PITCH_MAX
+    for _ in 0..40 { let _ = handle_event(mut s, ev_down, s.focus_target, app.now_ns) }
+    assert s.lab.pitch_deg == LAB_PITCH_MIN
+    render_frame(mut app, mut s)
+    assert app.contains("0.5x")
+    assert_clean_audit(app)
+
+    // Reset ('r') restores default vantage for current scene, resets elapsed_ms, and unpauses
+    let _ = send_key(mut app, mut s, 'r')
+    let (dy, dp, dz) = lab_scene_defaults(.Cube)
+    assert !s.lab.paused
+    assert s.lab.elapsed_ms == 0u64
+    assert s.lab.yaw_deg == dy && s.lab.pitch_deg == dp && s.lab.zoom_pct == dz
+
+    // Esc returns cleanly to gallery, preserves gallery settings, and halts Lab clock
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.frame_style == FrameStyle.Double
+    assert s.tempo == Tempo.Fast
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("Returned from 3D Graphics Lab")
+    let frozen_ms = s.lab.elapsed_ms
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == frozen_ms
+    assert_clean_audit(app)
+
+    // Keyboard '3' launches 3D Graphics Lab too
+    let _ = send_key(mut app, mut s, '3')
+    assert s.mode == AppMode.GraphicsLab
+    assert_clean_audit(app)
+}
+
+test "3d graphics lab themes, mono fallback, 120x40 scaling, undersized freeze/restore, and quit" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, '3')
+
+    // All 8 themes cycle live via 't' with clean audits and distinct visual styling
+    let (h_crimson, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    let _ = send_key(mut app, mut s, '2') // fast Braille Cube across all 8 theme transitions
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let _ = send_key(mut app, mut s, '1')
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    let (h_blood, _) = inspect_canvas_region(app, 0u16, 1u16, 80u16, 22u16)
+    assert h_blood != h_crimson
+
+    // Monochrome 80x24 renders all 6 scenes with shaded/Braille content and clean audits
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    for i in 0..LAB_SCENE_COUNT {
+        lab_select_scene(mut s.lab, lab_scene_from_index(i))
+        render_frame(mut mono, mut s)
+        assert_clean_audit(mono)
+        let m_area = capture_grid_area(mono, 0u16, 1u16, 80u16, 22u16)
+        assert std.text.contains(m_area, "█") || std.text.contains(m_area, "▓") || std.text.contains(m_area, "░") || std.text.contains(m_area, "⣿") || std.text.contains(m_area, "⠄") || std.text.contains(m_area, "⠁") || std.text.contains(m_area, "⠂") || std.text.contains(m_area, "⡀") || std.text.contains(m_area, "⠈") || std.text.contains(m_area, "⠐") || std.text.contains(m_area, "⠠") || std.text.contains(m_area, "⢀")
+    }
+
+    // Large 120x40 scales the 3D visuals across the entire viewport (including outer columns/rows!)
+    lab_select_scene(mut s.lab, .Mountains)
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("3D GRAPHICS LAB")
+    assert app.contains("1/6 MOUNTAINS")
+    assert app.contains("Yaw ")
+    assert app.contains("Pitch ")
+    assert app.contains("Zoom ")
+    assert app.contains("1-6/[/]")
+    let (_, wide_colors) = inspect_canvas_region(app, 0u16, 1u16, 120u16, 38u16)
+    assert wide_colors >= 40u64
+    // Right-most region (cols 90..119) is actively rendered, not empty margin
+    let (_, right_colors) = inspect_canvas_region(app, 90u16, 10u16, 28u16, 24u16)
+    assert right_colors >= 12u64
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify 120x40 on Globe and Torus too
+    let _ = send_key(mut app, mut s, '4')
+    assert app.contains("4/6 TORUS") && !app.contains("…")
+    assert_clean_audit(app)
+    let _ = send_key(mut app, mut s, '6')
+    assert app.contains("6/6 GLOBE") && !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 36x12 replaces viewport with clean centered notice, freezes sim/camera, restores cleanly
+    let saved_scene = s.lab.scene
+    let saved_yaw = s.lab.yaw_deg
+    let saved_ms = s.lab.elapsed_ms
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 56x18+")
+    assert app.contains("Esc gallery · q quit")
+    assert !app.contains("6/6 GLOBE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.tick(1_000_000_000u64)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT) // ignored while undersized
+    render_frame(mut app, mut s)
+    assert s.lab.elapsed_ms == saved_ms
+    assert s.lab.yaw_deg == saved_yaw
+    assert s.lab.scene == saved_scene
+
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.lab.scene == saved_scene
+    assert app.contains("6/6 GLOBE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Theme switched inside 3D Lab persists back to gallery, and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.palette == Palette.BloodRed
+    assert app.contains("BLOOD COVEN GALLERY")
+    let _ = send_key(mut app, mut s, '3')
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+priv fn make_fixture_snapshot(tick: u64, with_swap: bool) -> HostSnapshot {
+    let cores: Vec<CpuCounter> = []
+    for i in 0..24u64 {
+        let base_b = 1000u64 + i * 20u64
+        let base_t = 10_000u64 + i * 100u64
+        // Distinct per-core utilization: core 0 = 25%, core 12 = 50%, core 23 = 75%
+        let add_b = if i == 23u64 { 75u64 } else if i >= 12u64 { 50u64 } else { 25u64 }
+        cores.push(CpuCounter { busy: base_b + tick * add_b, total: base_t + tick * 100u64 })
+    }
+    let cpu = CpuSnapshot {
+        valid: true,
+        agg: CpuCounter { busy: 50_000u64 + tick * 380u64, total: 200_000u64 + tick * 1000u64 },
+        cores: move cores,
+    }
+    let mem = MemSnapshot {
+        valid: true,
+        mem_total_kb: 65_818_872u64,
+        mem_used_kb: 13_163_774u64 + tick * 102_400u64,
+        mem_avail_used: true,
+        buffers_kb: 230_512u64,
+        cached_kb: 10_972_996u64,
+        swap_total_kb: if with_swap { 7_842_812u64 } else { 0u64 },
+        swap_used_kb: if with_swap { 524_288u64 } else { 0u64 },
+    }
+    let disk = DiskSnapshot {
+        valid: true,
+        read_sectors: 100_000u64 + tick * 2048u64,  // 1 MiB/s
+        write_sectors: 50_000u64 + tick * 1024u64,  // 512 KiB/s
+        device_count: 1u64,
+        primary_name: "sda",
+    }
+    let net = NetSnapshot {
+        valid: true,
+        rx_bytes: 1_000_000u64 + tick * 524_288u64, // 512 KiB/s
+        tx_bytes: 2_000_000u64 + tick * 262_144u64, // 256 KiB/s
+        iface_count: 2u64,
+        excluded_virt: true,
+        primary_name: "enp11s0",
+    }
+    let procs: Vec<RawProc> = [
+        RawProc { pid: 101u64, comm: "alpha-worker", state_ch: 82u8, cpu_ticks: 500u64 + tick * 42u64, starttime: 100u64, rss_kb: 204_800u64 },
+        RawProc { pid: 202u64, comm: "zeta-db", state_ch: 83u8, cpu_ticks: 900u64 + tick * 15u64, starttime: 110u64, rss_kb: 1_048_576u64 },
+        RawProc { pid: 42u64, comm: "beta (io)", state_ch: 83u8, cpu_ticks: 100u64 + tick * 85u64, starttime: 120u64, rss_kb: 65_536u64 },
+        RawProc { pid: 999u64, comm: "gamma", state_ch: 83u8, cpu_ticks: 50u64 + tick * 5u64, starttime: 130u64, rss_kb: 512_000u64 },
+        RawProc { pid: 303u64, comm: "delta", state_ch: 83u8, cpu_ticks: 20u64 + tick * 2u64, starttime: 140u64, rss_kb: 32_768u64 },
+        RawProc { pid: 404u64, comm: "epsilon", state_ch: 83u8, cpu_ticks: 10u64 + tick * 1u64, starttime: 150u64, rss_kb: 16_384u64 },
+        RawProc { pid: 505u64, comm: "omega", state_ch: 83u8, cpu_ticks: 8u64 + tick * 1u64, starttime: 160u64, rss_kb: 8_192u64 },
+        RawProc { pid: 606u64, comm: "sigma", state_ch: 83u8, cpu_ticks: 6u64 + tick * 0u64, starttime: 170u64, rss_kb: 4_096u64 },
+        RawProc { pid: 707u64, comm: "theta", state_ch: 83u8, cpu_ticks: 4u64 + tick * 0u64, starttime: 180u64, rss_kb: 2_048u64 },
+        RawProc { pid: 808u64, comm: "kappa", state_ch: 83u8, cpu_ticks: 2u64 + tick * 0u64, starttime: 190u64, rss_kb: 1_024u64 },
+    ]
+    HostSnapshot {
+        supported: true,
+        cpu: move cpu,
+        mem,
+        disk: move disk,
+        net: move net,
+        procs: move procs,
+        procs_readable: true,
+    }
+}
+
+test "monitor parsers: /proc/stat, meminfo, disk dedup, net filter, tricky comm, PID reuse, and rates" {
+    // 1. /proc/stat parsing (guest not double-counted) & counter wrap safety
+    let stat_a = "cpu  1000 100 400 8500 0 0 0 0 500 0\ncpu0 500 0 200 4300 0 0 0 0 200 0\ncpu1 500 100 200 4200 0 0 0 0 300 0\nintr 12345\n"
+    let stat_b = "cpu  1300 100 500 9100 0 0 0 0 600 0\ncpu0 650 0 250 4600 0 0 0 0 250 0\ncpu1 650 100 250 4500 0 0 0 0 350 0\n"
+    let ca = parse_proc_stat(std.bytes.of_str(stat_a).view_of())
+    let cb = parse_proc_stat(std.bytes.of_str(stat_b).view_of())
+    assert ca.valid && cb.valid && ca.cores.len() == 2u64 && cb.cores.len() == 2u64
+    // Aggregate: d_busy = 400, d_total = 1000 -> 40.0% (400 tenths)
+    assert cpu_delta_pct_x10(ca.agg, cb.agg) == 400u64
+    // Counter reset/wrap returns 0 cleanly
+    assert cpu_delta_pct_x10(cb.agg, ca.agg) == 0u64
+
+    // 2. /proc/meminfo with MemAvailable AND no-swap case
+    let mem_avail_txt = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:   12000000 kB\nBuffers:          500000 kB\nCached:          4000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+    let ma = parse_proc_meminfo(std.bytes.of_str(mem_avail_txt).view_of())
+    assert ma.valid && ma.mem_avail_used
+    assert ma.mem_total_kb == 16_000_000u64 && ma.mem_used_kb == 4_000_000u64
+    assert ma.swap_total_kb == 0u64 && ma.swap_used_kb == 0u64
+
+    // Fallback when MemAvailable is absent
+    let mem_old_txt = "MemTotal:       10000000 kB\nMemFree:         3000000 kB\nBuffers:         1000000 kB\nCached:          2000000 kB\nSwapTotal:       4000000 kB\nSwapFree:        3000000 kB\n"
+    let mo = parse_proc_meminfo(std.bytes.of_str(mem_old_txt).view_of())
+    assert mo.valid && !mo.mem_avail_used
+    assert mo.mem_used_kb == 4_000_000u64 && mo.swap_used_kb == 1_000_000u64
+
+    // 3. /proc/diskstats deduplicates partitions (sda vs sda1/2/3, nvme0n1 vs nvme0n1p1, excludes loop0)
+    let disk_txt = "   8       0 sda 10 0 1000 5 20 0 2000 8 0 0 0\n   8       1 sda1 4 0 400 2 5 0 500 2 0 0 0\n   8       2 sda2 6 0 600 3 15 0 1500 6 0 0 0\n 259       0 nvme0n1 1 0 300 1 2 0 400 1 0 0 0\n 259       1 nvme0n1p1 1 0 300 1 2 0 400 1 0 0 0\n   7       0 loop0 5 0 9999 0 0 0 9999 0 0 0 0\n"
+    let empty_blk: Vec<str> = []
+    let ds_auto = parse_proc_diskstats(std.bytes.of_str(disk_txt).view_of(), empty_blk.view_of())
+    assert ds_auto.valid && ds_auto.device_count == 2u64
+    assert ds_auto.read_sectors == 1300u64 && ds_auto.write_sectors == 2400u64
+    let sys_blk: Vec<str> = ["sda", "loop0"]
+    let ds_sys = parse_proc_diskstats(std.bytes.of_str(disk_txt).view_of(), sys_blk.view_of())
+    assert ds_sys.valid && ds_sys.device_count == 1u64
+    assert ds_sys.read_sectors == 1000u64 && ds_sys.write_sectors == 2000u64
+
+    // 4. /proc/net/dev excludes lo & virtual container bridges/veths, handles colon flush to digits
+    let net_txt = "Inter-|   Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 999999 100 0 0 0 0 0 0 999999 100 0 0 0 0 0 0\nenp11s0:10000 10 0 0 0 0 0 0 25000 20 0 0 0 0 0 0\n br-abc: 8888 5 0 0 0 0 0 0 7777 5 0 0 0 0 0 0\nveth123: 8888 5 0 0 0 0 0 0 7777 5 0 0 0 0 0 0\n"
+    let ns = parse_proc_net_dev(std.bytes.of_str(net_txt).view_of())
+    assert ns.valid && ns.iface_count == 1u64 && ns.excluded_virt
+    assert ns.rx_bytes == 10_000u64 && ns.tx_bytes == 25_000u64
+
+    // 5. Tricky /proc/<pid>/stat names (spaces, nested parens, control bytes) & PID reuse guard
+    let tricky_stat = "4242 (Web Content (1)\x07\t) R 1 2 3 0 -1 4194304 0 0 0 0 120 30 0 0 20 0 1 0 77777 1000000 250 0\n"
+    let .Some(rp) = parse_proc_pid_stat(std.bytes.of_str(tricky_stat).view_of()) else { assert false; return }
+    assert rp.pid == 4242u64
+    assert rp.comm == "Web Content (1)? "
+    assert rp.state_ch == 82u8 // 'R'
+    assert rp.cpu_ticks == 150u64
+    assert rp.starttime == 77777u64
+    assert rp.rss_kb == 1000u64 // 250 pages * 4 KiB
+    // Truncated / malformed stat returns None cleanly
+    assert parse_proc_pid_stat(std.bytes.of_str("99 (exiting)").view_of()) is .None
+
+    // PID reuse: different starttime returns 0; matching starttime computes exact rate; wrap returns 0
+    let prev_p: Vec<PrevProcTick> = [PrevProcTick { pid: 4242u64, starttime: 77777u64, cpu_ticks: 100u64 }]
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 77777u64, 150u64, 1_000_000_000u64, 24u64) == 500u64 // 50.0%
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 99999u64, 150u64, 1_000_000_000u64, 24u64) == 0u64   // PID reused!
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 77777u64, 80u64, 1_000_000_000u64, 24u64) == 0u64    // counter reset!
+
+    // Rate math & sampling cadence guard (no double-sampling within < 1s or at same timestamp)
+    assert rate_bytes_per_sec(1000u64, 3048u64, 512u64, 1_000_000_000u64) == 1_048_576u64 // 1 MiB/s
+    assert rate_bytes_per_sec(3048u64, 1000u64, 512u64, 1_000_000_000u64) == 0u64         // wrap
+    let m = MonitorState.start()
+    assert should_sample_monitor(m, 1_000_000_000u64, 80u16, 24u16)
+    apply_monitor_snapshot(mut m, make_fixture_snapshot(0u64, true), 1_000_000_000u64)
+    assert !m.cpu_rates_ready && !m.disk_rates_ready && !m.net_rates_ready && !m.proc_rates_ready
+    assert !should_sample_monitor(m, 1_000_000_000u64, 80u16, 24u16) // identical timestamp
+    assert !should_sample_monitor(m, 1_500_000_000u64, 80u16, 24u16) // < 1.0s
+    assert should_sample_monitor(m, 2_000_000_000u64, 80u16, 24u16)  // >= 1.0s
+    apply_monitor_snapshot(mut m, make_fixture_snapshot(1u64, true), 2_000_000_000u64)
+    assert m.cpu_rates_ready && m.disk_rates_ready && m.net_rates_ready && m.proc_rates_ready
+    assert m.cpu_agg_x10 == 380u64
+    assert m.disk_read_bps == 1_048_576u64 && m.disk_write_bps == 524_288u64
+    assert m.net_rx_bps == 524_288u64 && m.net_tx_bps == 262_144u64
+
+    // Partial snapshot test: missing /proc/stat must NOT block disk/net/process rates,
+    // and when /proc/stat recovers it re-warms cleanly from a fresh baseline (no stale spike!)
+    let mp = MonitorState.start()
+    let p0 = make_fixture_snapshot(0u64, true)
+    p0.cpu = CpuSnapshot {}
+    apply_monitor_snapshot(mut mp, move p0, 1_000_000_000u64)
+    let p1 = make_fixture_snapshot(1u64, true)
+    p1.cpu = CpuSnapshot {}
+    apply_monitor_snapshot(mut mp, move p1, 2_000_000_000u64)
+    assert !mp.cpu_valid && !mp.cpu_rates_ready
+    assert mp.disk_rates_ready && mp.disk_read_bps == 1_048_576u64
+    assert mp.net_rates_ready && mp.net_rx_bps == 524_288u64
+    assert mp.proc_rates_ready && mp.procs[0u64].cpu_x10 == 850u64
+    // Now /proc/stat returns at t=3s -> first valid CPU read sets baseline without spurious rate; t=4s computes real CPU%
+    apply_monitor_snapshot(mut mp, make_fixture_snapshot(2u64, true), 3_000_000_000u64)
+    assert mp.cpu_valid && !mp.cpu_rates_ready
+    apply_monitor_snapshot(mut mp, make_fixture_snapshot(3u64, true), 4_000_000_000u64)
+    assert mp.cpu_rates_ready && mp.cpu_agg_x10 == 380u64
+}
+
+test "live system monitor UI: ribbon click, 24 cores, sorting, scroll, pause, missing data, themes, sizes" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All 4 gallery launchers fit at 80x24 even in Blood Red with bat emblem and zero ellipses
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // 'm' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'm')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters Live System Monitor
+    let .Some(m_rect) = app.rt.node_rect(id_launch_monitor()) else { assert false; return }
+    let .Some(m_ix) = app.click(m_rect.x + 1u16, m_rect.y) else { assert false; return }
+    let .Some(m_msg) = app.rt.msg_at(m_ix) else { assert false; return }
+    let _ = apply_msg(mut s, m_msg, app.now_ns)
+
+    // First fixture sample (no-swap case): shows MemAvailable RAM, No swap, warming rates
+    apply_monitor_snapshot(mut s.monitor, make_fixture_snapshot(0u64, false), 1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.SystemMonitor
+    assert app.contains("LIVE SYSTEM MONITOR")
+    assert app.contains("CPU (24 CORES)")
+    assert app.contains("No swap configured")
+    assert app.contains("warming")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Second fixture sample (+1s, with swap): live rates, per-core bars, and sorted processes
+    apply_monitor_snapshot(mut s.monitor, make_fixture_snapshot(1u64, true), 2_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert app.contains("CPU 38.0%")
+    assert app.contains("C00 ") && app.contains("C11 ")
+    assert !app.contains("C23 ") // page 1/2 shows C00..C11 at 80x24
+    assert app.contains("beta (io)") // top CPU process (85.0%)
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Press 'c' to inspect page 2/2 (C12..C23) so all 24 cores are viewable at 80x24
+    let _ = send_key(mut app, mut s, 'c')
+    assert app.contains("C12 ") && app.contains("C23 ")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Sorting by CPU, RAM, PID, NAME + ascending/descending toggle
+    assert s.monitor.procs[0u64].pid == 42u64 // CPU desc: beta (io) 85%
+    let _ = send_key(mut app, mut s, 's')     // RAM desc: zeta-db 1 GiB
+    assert s.monitor.sort_key == ProcSort.Ram && s.monitor.procs[0u64].pid == 202u64
+    assert app.contains("RSS▼")
+    let _ = send_key(mut app, mut s, 'o')     // RAM asc: kappa 1 MiB
+    assert !s.monitor.sort_desc && s.monitor.procs[0u64].pid == 808u64
+    assert app.contains("RSS▲")
+    let _ = send_key(mut app, mut s, '3')     // PID asc: 42
+    assert s.monitor.sort_key == ProcSort.Pid && s.monitor.procs[0u64].pid == 42u64
+    let _ = send_key(mut app, mut s, '4')     // NAME asc: alpha-worker
+    assert s.monitor.sort_key == ProcSort.Name && s.monitor.procs[0u64].pid == 101u64
+    let _ = send_key(mut app, mut s, '1')     // CPU desc again
+    assert s.monitor.sort_key == ProcSort.Cpu && s.monitor.sort_desc
+
+    // Pause freezes sampling while scrolling, sorting, and paused resize clamping continue working
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.monitor.paused && app.contains("PAUSED")
+    assert !should_sample_monitor(s.monitor, 5_000_000_000u64, 80u16, 24u16)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    assert s.monitor.selected_idx == 1u64
+    let _ = send_key(mut app, mut s, terminal.KEY_END)
+    assert s.monitor.selected_idx == 9u64
+    assert s.monitor.scroll_top > 0u64
+    // Resize while paused: expanding to 120x40 and shrinking back to 80x24 keeps End selection visible!
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.monitor.selected_idx == 9u64 && s.monitor.scroll_top == 0u64
+    assert app.contains("▸ ") && app.contains("kappa")
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.monitor.selected_idx == 9u64
+    assert s.monitor.selected_idx >= s.monitor.scroll_top && s.monitor.selected_idx < s.monitor.scroll_top + s.monitor.last_visible_rows
+    assert app.contains("kappa")
+    let _ = send_key(mut app, mut s, terminal.KEY_HOME)
+    assert s.monitor.selected_idx == 0u64 && s.monitor.scroll_top == 0u64
+    let _ = send_key(mut app, mut s, 'p')
+    assert !s.monitor.paused && s.monitor.reset_baseline_next
+
+    // All 8 themes cycle live + Monochrome passes audits
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Wide threshold 108x32 and large 120x40 show all 24 cores, 4 I/O sparklines, sum scope, zero ellipses
+    app.resize(108u16, 32u16)
+    render_frame(mut app, mut s)
+    assert app.contains("C00 ") && app.contains("C23 ")
+    assert app.contains("sda whole") && app.contains("sum(2if) filtered")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("C00 ") && app.contains("C11 ") && app.contains("C12 ") && app.contains("C23 ")
+    assert app.contains("DSK RD ") && app.contains("DSK WR ") && app.contains("NET RX ") && app.contains("NET TX ")
+    assert app.contains("sda whole") && app.contains("sum(2if) excl lo/virt")
+    assert app.contains("MEM%") && app.contains("LOAD")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 72x24 and 36x12 display clean centered resize notice and freeze sampling & keys
+    app.resize(72u16, 24u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !should_sample_monitor(s.monitor, 9_000_000_000u64, 72u16, 24u16)
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !should_sample_monitor(s.monitor, 9_000_000_000u64, 36u16, 12u16)
+    let _ = send_key(mut app, mut s, 's') // ignored while undersized
+    assert s.monitor.sort_key == ProcSort.Cpu
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Unsupported / unreadable /proc renders honest message without fake data
+    apply_monitor_snapshot(mut s.monitor, HostSnapshot { supported: false, status_note: "Unable to read /proc on this host" }, 4_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert app.contains("Unable to read /proc on this host")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Esc returns to gallery preserving gallery settings; 'm' re-enters and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.frame_style == FrameStyle.Double && s.tempo == Tempo.Fast
+    assert app.contains("Returned from Live System Monitor")
+    assert_clean_audit(app)
+    let _ = send_key(mut app, mut s, 'm')
+    assert s.mode == AppMode.SystemMonitor
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+test "paint engine: interpolation, 2x4 Braille masks, shapes, fill, gesture undo/redo, oversized cap, ASCII export" {
+    let p = PaintState.new()
+    paint_sync_viewport(mut p, 80u16, 24u16)
+    let x0 = p.view_x0.to_u32()
+    let y0 = p.view_y0.to_u32()
+
+    // 1. Freehand mouse drag skipping 10 cells interpolates continuously, release outside commits as ONE gesture
+    assert paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, x0 + 2u32, y0 + 2u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_DRAG, 0u8, x0 + 12u32, y0 + 2u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_RELEASE, 0u8, 1u32, 0u32, 128u8, 128u8) // released outside canvas!
+    assert !p.dragging && p.undo_stack.len() == 1u64
+    for cx in 2u64..=12u64 {
+        assert p.cells[2u64 * p.canvas_w + cx].kind is .Unicode
+    }
+
+    // Whole drag undoes in ONE step, redoes in ONE step, and new edit clears redo branch
+    assert paint_undo(mut p)
+    assert p.undo_stack.len() == 0u64 && p.redo_stack.len() == 1u64
+    for cx in 2u64..=12u64 {
+        assert p.cells[2u64 * p.canvas_w + cx].kind is .Empty
+    }
+    assert paint_redo(mut p)
+    assert p.undo_stack.len() == 1u64 && p.redo_stack.len() == 0u64
+    assert paint_undo(mut p)
+    assert p.redo_stack.len() == 1u64
+    paint_stamp_point(mut p, 0i64, 0i64, false)
+    paint_commit_gesture(mut p)
+    assert p.redo_stack.len() == 0u64 // new edit invalidated redo!
+
+    // 2. Real 2x4 Braille sub-cell dot masks (not a static stamp!) & single-dot erase
+    p.mode = .Braille
+    p.ink = 2u8
+    paint_stamp_point(mut p, 6i64, 8i64, false) // cell (3,2) sub-dot (0,0) -> bit 0x01
+    paint_stamp_point(mut p, 7i64, 11i64, false) // cell (3,2) sub-dot (1,3) -> bit 0x80
+    paint_commit_gesture(mut p)
+    let bc = p.cells[2u64 * p.canvas_w + 3u64]
+    assert (bc.kind is .Braille) && bc.dots == 0x81u8 && bc.color == 2u8
+    paint_stamp_point(mut p, 6i64, 8i64, true) // erase ONLY sub-dot (0,0)
+    paint_commit_gesture(mut p)
+    let bc2 = p.cells[2u64 * p.canvas_w + 3u64]
+    assert (bc2.kind is .Braille) && bc2.dots == 0x80u8
+
+    // 3. Shapes (Line, Rect, Ellipse) preview non-destructively until release, then commit as 1 gesture
+    p.mode = .Unicode
+    p.tool = .Rect
+    p.glyph = 5u8 // '✦' -> '*' in ASCII
+    let u_before = p.undo_stack.len()
+    assert paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, x0 + 20u32, y0 + 4u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_DRAG, 0u8, x0 + 26u32, y0 + 8u32, 128u8, 128u8)
+    assert p.shape_preview
+    assert p.cells[4u64 * p.canvas_w + 20u64].kind is .Empty // preview has NOT mutated canvas yet!
+    assert paint_handle_mouse(mut p, terminal.MOUSE_RELEASE, 0u8, x0 + 26u32, y0 + 8u32, 128u8, 128u8)
+    assert !p.shape_preview && p.undo_stack.len() == u_before + 1u64
+    assert p.cells[4u64 * p.canvas_w + 20u64].kind is .Unicode
+    assert p.cells[8u64 * p.canvas_w + 26u64].kind is .Unicode
+    assert p.cells[6u64 * p.canvas_w + 23u64].kind is .Empty // interior hollow!
+
+    // Flood fill inside the rectangle fills interior without leaking outside
+    p.glyph = 0u8 // '█' -> '#' in ASCII
+    paint_flood_fill(mut p, 23i64, 6i64)
+    assert p.cells[6u64 * p.canvas_w + 23u64].kind is .Unicode
+    assert p.cells[6u64 * p.canvas_w + 23u64].glyph == 0u8
+    assert p.cells[3u64 * p.canvas_w + 23u64].kind is .Empty // outside untouched!
+
+    // Braille Ellipse commits real sub-cell dots across multiple cells
+    p.mode = .Braille
+    p.tool = .Ellipse
+    paint_commit_shape(mut p, 16i64, 24i64, 34i64, 40i64)
+    let ellip_dots: u64 = 0u64
+    for cy in 6u64..=10u64 {
+        for cx in 8u64..=17u64 {
+            let c = p.cells[cy * p.canvas_w + cx]
+            if (c.kind is .Braille) && c.dots != 0u8 { ellip_dots += 1u64 }
+        }
+    }
+    assert ellip_dots >= 10u64
+
+    // 4. Meaningful ASCII export: pure printable ASCII + '\n', zero ANSI escapes, maps both Unicode & Braille
+    let (ascii, lines) = export_paint_ascii_text(p)
+    assert lines >= 9u64
+    let ab = std.bytes.of_str(ascii).view_of()
+    assert ab.len > 0u64 && ab[ab.len - 1u64] == 10u8
+    for i in 0..ab.len {
+        let b = ab[i]
+        assert b == 10u8 || (b >= 32u8 && b <= 126u8)
+    }
+    assert std.text.contains(ascii, "*") && std.text.contains(ascii, "#")
+    assert braille_mask_to_ascii(0x01u8) == "'" && braille_mask_to_ascii(0xFFu8) == "#"
+
+    // 5. Bounded undo memory (`<= PAINT_MAX_UNDO`)
+    p.mode = .Unicode
+    for k in 0..(PAINT_MAX_UNDO + 6u64) {
+        p.glyph = (k % 8u64).to_u8()
+        paint_stamp_point(mut p, 2i64, 2i64, false)
+        paint_commit_gesture(mut p)
+    }
+    assert p.undo_stack.len() == PAINT_MAX_UNDO
+
+    // 6. Oversized viewport (> 263 cols, per D41): safely capped to PAINT_MAX_DIM, far-edge fill & mouse stay in-bounds
+    paint_sync_viewport(mut p, 280u16, 60u16)
+    assert p.canvas_w == PAINT_MAX_DIM && p.view_w == PAINT_MAX_DIM
+    assert !paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, 275u32, 10u32, 128u8, 128u8) // outside capped drawable region
+    // Fence off bottom-right corner and flood-fill right at the far edge (239, 55) safely
+    p.tool = .Rect
+    paint_commit_shape(mut p, 470i64, 200i64, 478i64, 220i64)
+    paint_flood_fill(mut p, 237i64, 52i64)
+    assert p.cells[52u64 * p.canvas_w + 237u64].kind is .Unicode
+    paint_flood_fill(mut p, 250i64, 52i64) // past edge: safely ignored!
+}
+
+test "paint studio UI: all 5 badges incl Blood Red, mouse+keyboard drawing, persistence, themes, resize, quit" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All 5 gallery launchers fit cleanly at 80x24 including Blood Red with bat emblem
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert app.contains("a Paint")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert app.contains("a Paint")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // 'a' must NOT hijack an open Palette dropdown
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'a')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters Paint Studio cleanly
+    let .Some(a_rect) = app.rt.node_rect(id_launch_paint()) else { assert false; return }
+    let .Some(a_ix) = app.click(a_rect.x + 1u16, a_rect.y) else { assert false; return }
+    let .Some(a_msg) = app.rt.msg_at(a_ix) else { assert false; return }
+    let _ = apply_msg(mut s, a_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.PaintStudio
+    assert app.contains("PAINT") && app.contains("BRUSH")
+    assert app.contains("Drag or Space to draw")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify 80x24 status texts fit completely without mid-word clipping (entry, shape drag, anchor, pen-down; per D43)
+    let _ = send_key(mut app, mut s, '5') // Ellipse tool
+    let _ = send_key(mut app, mut s, ' ') // set keyboard anchor
+    assert app.contains("Arrows aim, Space commits") && !app.contains("…")
+    let _ = send_key(mut app, mut s, terminal.KEY_BACKSPACE) // cancel anchor
+    let ex0 = s.paint.view_x0.to_u32()
+    let ey0 = s.paint.view_y0.to_u32()
+    assert paint_handle_mouse(mut s.paint, terminal.MOUSE_PRESS, 0u8, ex0 + 4u32, ey0 + 4u32, 128u8, 128u8)
+    render_frame(mut app, mut s)
+    assert app.contains("Release to draw ELLIPSE") && !app.contains("…")
+    assert_clean_audit(app)
+    paint_cancel_drag(mut s.paint)
+    let _ = send_key(mut app, mut s, '1') // back to Brush
+
+    // Keyboard fine drawing: stamp Unicode, switch to Braille ('b'), move 1 sub-dot, stamp, pen-down drag
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.paint.undo_stack.len() == 1u64
+    let _ = send_key(mut app, mut s, 'b')
+    assert s.paint.mode == CanvasMode.Braille
+    assert app.contains("b Braille") && !app.contains("…")
+    assert_clean_audit(app)
+    let px0 = s.paint.cur_px
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.paint.cur_px == px0 + 1i64 // sub-pixel dot step in Braille mode!
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    assert s.paint.key_pen_down && app.contains("PEN") && app.contains("Arrows draw, Enter lifts")
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen up -> 1 gesture!
+    assert !s.paint.key_pen_down && s.paint.undo_stack.len() == 2u64
+
+    // Pen-down -> arrows -> Undo ('u') BEFORE pen-up commits & undoes cleanly, Redo ('y') restores (per D42)
+    let _ = send_key(mut app, mut s, 'b') // Unicode mode for clean cell verification
+    let u_pre_pen = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let pen_cx = (s.paint.cur_px / 2i64).to_u64()
+    let pen_cy = (s.paint.cur_py / 4i64).to_u64()
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.paint.key_pen_down
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Unicode
+    let _ = send_key(mut app, mut s, 'u') // undo BEFORE pen-up!
+    assert !s.paint.key_pen_down && s.paint.undo_stack.len() == u_pre_pen && s.paint.redo_stack.len() == 1u64
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Empty
+    let _ = send_key(mut app, mut s, 'y') // redo restores entire pen-down stroke!
+    assert s.paint.undo_stack.len() == u_pre_pen + 1u64 && s.paint.redo_stack.len() == 0u64
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Unicode
+
+    // Pen-down -> arrows -> tool switch ('2') commits pending stroke before switching (per D42)
+    let u_pre_sw = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, '2') // switch to Eraser before pen-up
+    assert !s.paint.key_pen_down && (s.paint.tool is .Eraser) && s.paint.undo_stack.len() == u_pre_sw + 1u64
+    let _ = send_key(mut app, mut s, '1') // back to Brush
+
+    // Export shortcut sets pending flag; apply simulated outcome and verify full filename visible at 80x24
+    let _ = send_key(mut app, mut s, 'x')
+    assert s.paint_export_pending
+    s.paint_export_pending = false
+    paint_apply_export_outcome(mut s.paint, ExportOutcome { ok: true, filename: "blood-paint-001.txt", lines: 12u64 })
+    render_frame(mut app, mut s)
+    assert app.contains("blood-paint-001.txt")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Art persists across Esc to gallery and re-entry via 'a'
+    let saved_undo_n = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.frame_style == FrameStyle.Double && s.tempo == Tempo.Fast
+    assert app.contains("Returned from Paint Studio")
+    let _ = send_key(mut app, mut s, 'a')
+    assert s.mode == AppMode.PaintStudio && s.paint.undo_stack.len() == saved_undo_n
+
+    // All 8 themes + Monochrome pass layout audits
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Large 120x40 grows canvas preserving art; art painted at col 85 survives shrink to 80x24 & restore!
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("PAINT STUDIO") && !app.contains("…")
+    assert_clean_audit(app)
+    s.paint.mode = .Unicode
+    paint_stamp_point(mut s.paint, 170i64, 40i64, false) // cell (85, 10)
+    paint_commit_gesture(mut s.paint)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+
+    // Shrink to 80x24 and undersized 36x12, then restore 120x40 -> art at (85, 10) still intact!
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+    assert_clean_audit(app)
+
+    app.resize(79u16, 23u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x24+") && app.contains("artwork preserved")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x24+") && app.contains("artwork preserved")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Oversized 280x50 renders cleanly without panic or audit issues (per D41)
+    app.resize(280u16, 50u16)
+    render_frame(mut app, mut s)
+    assert s.paint.canvas_w == PAINT_MAX_DIM && s.paint.view_w == PAINT_MAX_DIM
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+    assert_clean_audit(app)
+
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
 }

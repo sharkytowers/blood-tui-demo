@@ -1,0 +1,673 @@
+/// Terminal Paint Studio interactive mouse/keyboard input, theme-aware artist ink swatches,
+/// live shape preview, and responsive full-screen UI (`80x24` and `120x40+`, all 8 themes + Mono).
+namespace blood_tui_demo
+
+// ============================================================================
+// Theme-Aware 8-Color Artist Ink Swatches (Truecolor / C256 / C16 / Mono)
+// ============================================================================
+
+priv fn paint_ink_hex(p: Palette, ink: u8) -> u32 {
+    let idx = ink % PAINT_INK_COUNT
+    match p {
+        // Blood Red: strictly scarlet, oxblood, silver/bone/ash, candle-yellow (zero green/blue)
+        .BloodRed => match idx {
+            0u8 => 0xF02E3Du32, // Scarlet
+            1u8 => 0xF2C94Cu32, // Candle Gold
+            2u8 => 0xEAE4E8u32, // Bone White
+            3u8 => 0xFF6B6Bu32, // Arterial Rose
+            4u8 => 0xB81D2Bu32, // Oxblood
+            5u8 => 0xA8A0A6u32, // Ash Silver
+            6u8 => 0xFF9F5Au32, // Ember
+            _ => 0x6E2630u32,   // Deep Clot
+        },
+        // Ivory Studio (Light background): high-contrast rich artist inks on paper
+        .Ivory => match idx {
+            0u8 => 0xB82E2Eu32, // Vermilion
+            1u8 => 0x1A5FB4u32, // Cobalt
+            2u8 => 0x1D7A4Au32, // Viridian
+            3u8 => 0xB86B14u32, // Ochre
+            4u8 => 0x7A2E8Eu32, // Plum
+            5u8 => 0x147A7Au32, // Teal
+            6u8 => 0x262A34u32, // India Ink
+            _ => 0x6B7280u32,   // Graphite
+        },
+        .AuroraIce => match idx {
+            0u8 => 0x4CE8F4u32, // Glacial Cyan
+            1u8 => 0x6CF0C2u32, // Polar Mint
+            2u8 => 0xEFFBFFu32, // Snow
+            3u8 => 0x74A8FFu32, // Sapphire
+            4u8 => 0xC48BFFu32, // Aurora Violet
+            5u8 => 0xFFE484u32, // Starlight
+            6u8 => 0xFF7B93u32, // Coral Flare
+            _ => 0x5A8899u32,   // Fjord Slate
+        },
+        .NeonDusk => match idx {
+            0u8 => 0xFF4FA3u32, // Hot Pink
+            1u8 => 0xD46BFFu32, // Orchid
+            2u8 => 0xFFAD87u32, // Peach
+            3u8 => 0x5EEAD4u32, // Cyber Mint
+            4u8 => 0xFFE46Bu32, // Neon Gold
+            5u8 => 0x64B5FFu32, // Electric Blue
+            6u8 => 0xFFEAF5u32, // Vapor White
+            _ => 0x9D6AB8u32,   // Dusk Violet
+        },
+        _ => match idx {
+            0u8 => 0xFF5D6Cu32, // Crimson
+            1u8 => 0xFFBE55u32, // Amber Gold
+            2u8 => 0x5CE69Eu32, // Emerald
+            3u8 => 0x56CCF2u32, // Sky Cyan
+            4u8 => 0xC084FCu32, // Orchid
+            5u8 => 0xFF8C5Au32, // Coral
+            6u8 => 0xF4F6FAu32, // Chalk White
+            _ => 0x8E9BB0u32,   // Cool Slate
+        },
+    }
+}
+
+priv fn paint_ink_c256(p: Palette, ink: u8) -> u8 {
+    let idx = ink % PAINT_INK_COUNT
+    match p {
+        .BloodRed => match idx {
+            0u8 => 196u8, 1u8 => 221u8, 2u8 => 254u8, 3u8 => 203u8,
+            4u8 => 124u8, 5u8 => 247u8, 6u8 => 209u8, _ => 88u8,
+        },
+        .Ivory => match idx {
+            0u8 => 124u8, 1u8 => 25u8, 2u8 => 28u8, 3u8 => 130u8,
+            4u8 => 90u8, 5u8 => 30u8, 6u8 => 235u8, _ => 242u8,
+        },
+        _ => match idx {
+            0u8 => 203u8, 1u8 => 221u8, 2u8 => 84u8, 3u8 => 81u8,
+            4u8 => 177u8, 5u8 => 209u8, 6u8 => 231u8, _ => 246u8,
+        },
+    }
+}
+
+priv fn paint_ink_color(p: Palette, ink: u8, th: tui.Theme, sec: tui.InkPen, depth: std.sys.ColorDepth) -> ui.tokens.PackedColor {
+    match depth {
+        .Truecolor => ui.tokens.PackedColor.hex(paint_ink_hex(p, ink)),
+        .C256 => ui.tokens.PackedColor.palette(paint_ink_c256(p, ink)),
+        .C16 => {
+            let ansi_idx: u8 = match p {
+                .BloodRed => match ink % PAINT_INK_COUNT {
+                    0u8 | 3u8 => 9u8, 1u8 | 6u8 => 11u8, 2u8 => 15u8, 4u8 | 7u8 => 1u8, _ => 7u8,
+                },
+                _ => match ink % PAINT_INK_COUNT {
+                    0u8 => 9u8, 1u8 => 11u8, 2u8 => 10u8, 3u8 => 14u8,
+                    4u8 => 13u8, 5u8 => 3u8, 6u8 => 15u8, _ => 7u8,
+                },
+            }
+            ui.tokens.PackedColor.ansi(ansi_idx)
+        },
+        .Mono => match ink % 3u8 {
+            0u8 => th.title.foreground,
+            1u8 => sec.foreground,
+            _ => th.text.foreground,
+        },
+    }
+}
+
+// ============================================================================
+// Interactive Mouse & Keyboard Drawing Handlers
+// ============================================================================
+
+priv fn mouse_to_canvas_px(p: PaintState, col: u32, row: u32, sub_x: u8, sub_y: u8) -> (bool, i64, i64) {
+    let x0 = p.view_x0.to_i64()
+    let y0 = p.view_y0.to_i64()
+    let vw = std.num.min<u64>(p.view_w, p.canvas_w).to_i64()
+    let vh = std.num.min<u64>(p.view_h, p.canvas_h).to_i64()
+    let ci = col.to_i64() - x0
+    let ri = row.to_i64() - y0
+    let inside = ci >= 0i64 && ri >= 0i64 && ci < vw && ri < vh
+    let c_clamped = std.num.clamp<i64>(ci, 0i64, std.num.max<i64>(0i64, vw - 1i64))
+    let r_clamped = std.num.clamp<i64>(ri, 0i64, std.num.max<i64>(0i64, vh - 1i64))
+    let dx: i64 = if sub_x >= 128u8 { 1i64 } else { 0i64 }
+    let dy: i64 = std.num.clamp<i64>((sub_y.to_i64() * 4i64) / 256i64, 0i64, 3i64)
+    (inside, c_clamped * 2i64 + dx, r_clamped * 4i64 + dy)
+}
+
+/// Handles mouse press, drag, release, hover move, and leave events on the Paint Studio canvas.
+/// Handles smooth interpolated freehand drags, live shape previews, right-click erasing,
+/// and safe clamping/finishing when dragging or releasing outside the canvas.
+pub fn paint_handle_mouse(
+    mut p: PaintState,
+    kind: u8,
+    button: u8,
+    col: u32,
+    row: u32,
+    sub_x: u8,
+    sub_y: u8,
+) -> bool {
+    let (inside, px, py) = mouse_to_canvas_px(p, col, row, sub_x, sub_y)
+
+    if kind == terminal.MOUSE_PRESS {
+        if !inside {
+            // Clicking outside canvas while a drag/preview/pen-down is open commits & finishes cleanly
+            if p.dragging || p.shape_preview || p.key_pen_down {
+                paint_cancel_drag(mut p)
+                return true
+            }
+            return false
+        }
+        if p.key_pen_down {
+            paint_cancel_drag(mut p)
+        }
+        p.cur_px = px
+        p.cur_py = py
+        let is_right = button == 2u8
+        if !is_right && (p.tool is .Fill) {
+            paint_cancel_drag(mut p)
+            paint_flood_fill(mut p, px / 2i64, py / 4i64)
+            return true
+        }
+        if !is_right && p.tool.is_shape() {
+            paint_cancel_drag(mut p)
+            p.dragging = true
+            p.shape_preview = true
+            p.anchor_px = px
+            p.anchor_py = py
+            p.last_px = px
+            p.last_py = py
+            p.status_msg = "Release to draw ${p.tool.label()}"
+            return true
+        }
+        // Freehand Brush or Eraser (or Right-click erase)
+        paint_cancel_drag(mut p)
+        let erase = is_right || (p.tool is .Eraser)
+        p.dragging = true
+        p.drag_erase = erase
+        p.shape_preview = false
+        p.anchor_px = px
+        p.anchor_py = py
+        p.last_px = px
+        p.last_py = py
+        paint_stamp_point(mut p, px, py, erase)
+        p.status_msg = if erase { "Erasing..." } else { "Drawing (${p.mode.label()})" }
+        return true
+    }
+
+    if kind == terminal.MOUSE_DRAG {
+        if !p.dragging { return false }
+        p.cur_px = px
+        p.cur_py = py
+        if p.shape_preview {
+            p.last_px = px
+            p.last_py = py
+        } else {
+            paint_stroke_segment(mut p, p.last_px, p.last_py, px, py, p.drag_erase)
+            p.last_px = px
+            p.last_py = py
+        }
+        return true
+    }
+
+    if kind == terminal.MOUSE_RELEASE {
+        if !p.dragging { return false }
+        if p.shape_preview {
+            if inside {
+                p.last_px = px
+                p.last_py = py
+                p.cur_px = px
+                p.cur_py = py
+            }
+            paint_commit_shape(mut p, p.anchor_px, p.anchor_py, p.last_px, p.last_py)
+            p.status_msg = "Drew ${p.tool.label()} (${p.mode.label()})"
+        } else {
+            if inside {
+                paint_stroke_segment(mut p, p.last_px, p.last_py, px, py, p.drag_erase)
+            }
+            paint_commit_gesture(mut p)
+            p.status_msg = if p.drag_erase { "Erased stroke" } else { "Committed stroke" }
+        }
+        p.dragging = false
+        p.drag_erase = false
+        p.shape_preview = false
+        return true
+    }
+
+    if kind == terminal.MOUSE_LEAVE {
+        if p.dragging {
+            if p.shape_preview {
+                paint_commit_shape(mut p, p.anchor_px, p.anchor_py, p.last_px, p.last_py)
+            } else {
+                paint_commit_gesture(mut p)
+            }
+            p.dragging = false
+            p.drag_erase = false
+            p.shape_preview = false
+            return true
+        }
+        return false
+    }
+
+    if kind == terminal.MOUSE_MOVE {
+        if p.dragging {
+            // Button released outside window without a release packet: commit safely
+            if p.shape_preview {
+                paint_commit_shape(mut p, p.anchor_px, p.anchor_py, p.last_px, p.last_py)
+            } else {
+                paint_commit_gesture(mut p)
+            }
+            p.dragging = false
+            p.drag_erase = false
+            p.shape_preview = false
+            return true
+        }
+        if inside && (p.cur_px != px || p.cur_py != py) {
+            p.cur_px = px
+            p.cur_py = py
+            if p.shape_preview {
+                p.last_px = px
+                p.last_py = py
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Moves the keyboard cursor by `(dx, dy)` (1 sub-pixel dot in Braille mode, 1 full cell in Unicode mode).
+pub fn paint_move_cursor(mut p: PaintState, dx: i64, dy: i64) -> bool {
+    let eff_w = std.num.min<u64>(p.view_w, p.canvas_w)
+    let eff_h = std.num.min<u64>(p.view_h, p.canvas_h)
+    let step_x = if p.mode is .Braille { dx } else { dx * 2i64 }
+    let step_y = if p.mode is .Braille { dy } else { dy * 4i64 }
+    let max_px = std.num.max<i64>(0i64, (eff_w * 2u64).to_i64() - 1i64)
+    let max_py = std.num.max<i64>(0i64, (eff_h * 4u64).to_i64() - 1i64)
+    let nx = std.num.clamp<i64>(p.cur_px + step_x, 0i64, max_px)
+    let ny = std.num.clamp<i64>(p.cur_py + step_y, 0i64, max_py)
+    if nx == p.cur_px && ny == p.cur_py { return false }
+
+    let prev_x = p.cur_px
+    let prev_y = p.cur_py
+    p.cur_px = nx
+    p.cur_py = ny
+
+    if p.shape_preview {
+        p.last_px = nx
+        p.last_py = ny
+    } else if p.key_pen_down && ((p.tool is .Brush) || (p.tool is .Eraser)) {
+        paint_stroke_segment(mut p, prev_x, prev_y, nx, ny, p.tool is .Eraser)
+    }
+    true
+}
+
+/// Keyboard `Space` action: stamps brush/eraser, floods, or sets/commits shape anchor & endpoint.
+pub fn paint_keyboard_space(mut p: PaintState) {
+    if p.tool is .Fill {
+        paint_flood_fill(mut p, p.cur_px / 2i64, p.cur_py / 4i64)
+        return
+    }
+    if p.tool.is_shape() {
+        if !p.shape_preview {
+            p.shape_preview = true
+            p.anchor_px = p.cur_px
+            p.anchor_py = p.cur_py
+            p.last_px = p.cur_px
+            p.last_py = p.cur_py
+            p.status_msg = "Arrows aim, Space commits"
+        } else {
+            paint_commit_shape(mut p, p.anchor_px, p.anchor_py, p.cur_px, p.cur_py)
+            p.shape_preview = false
+            p.status_msg = "Drew ${p.tool.label()} (${p.mode.label()})"
+        }
+        return
+    }
+    // Single-point brush or eraser stamp committed as one gesture
+    let erase = p.tool is .Eraser
+    paint_stamp_point(mut p, p.cur_px, p.cur_py, erase)
+    paint_commit_gesture(mut p)
+    p.status_msg = if erase { "Erased point" } else { "Stamped ${p.mode.label()}" }
+}
+
+/// Keyboard `Enter` action: toggles continuous pen-down keyboard drawing (whole drag = 1 undo gesture!).
+pub fn paint_toggle_key_pen(mut p: PaintState) {
+    if p.tool.is_shape() {
+        paint_keyboard_space(mut p)
+        return
+    }
+    if p.tool is .Fill {
+        paint_flood_fill(mut p, p.cur_px / 2i64, p.cur_py / 4i64)
+        return
+    }
+    if p.key_pen_down {
+        p.key_pen_down = false
+        paint_commit_gesture(mut p)
+        p.status_msg = "Pen up (gesture saved)"
+    } else {
+        p.key_pen_down = true
+        paint_stamp_point(mut p, p.cur_px, p.cur_py, p.tool is .Eraser)
+        p.status_msg = "Arrows draw, Enter lifts"
+    }
+}
+
+/// Applies an `ExportOutcome` into the Paint Studio status message.
+pub fn paint_apply_export_outcome(mut p: PaintState, move res: ExportOutcome) {
+    if res.ok {
+        p.status_msg = "Saved ${res.filename} (${res.lines}L)"
+    } else {
+        p.status_msg = res.error.clone()
+    }
+}
+
+// ============================================================================
+// Full-Screen Terminal Paint Studio View (`80x24` and `120x40+`, All Themes + Mono)
+// ============================================================================
+
+priv fn draw_rail_btn(
+    mut v: tui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    msg: Msg,
+    th: tui.Theme,
+    sec: tui.InkPen,
+) {
+    let bg = if active { th.selected } else { th.raised }
+    let fg = if active { th.title } else { th.text }
+    let mark = if active { "▸" } else { " " }
+    v.row_keyed(key, width: .Fill, height: .fixed(1u16), background: bg) { v =>
+        v.on_click(msg)
+        v.rich(width: .Fill, height: .fixed(1u16), background: bg) { v =>
+            v.span("${mark}", pen_style(if active { th.accent } else { sec }, bg, true))
+            v.span(label, pen_style(fg, bg, active))
+        }
+    }
+}
+
+/// Renders the full-screen Terminal Paint Studio into `v`.
+pub fn draw_paint_studio(s: State, mut v: tui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let th = resolve_theme(s.palette, v.color_depth())
+    let sec = secondary_pen(s.palette, th)
+    let border = s.frame_style.to_border()
+    let motif = s.palette.glyph()
+    let p = s.paint
+    let depth = v.color_depth()
+
+    v.with_theme(th) { v =>
+        // Clean centered resize notice on undersized terminals (artwork stays intact in memory!)
+        if vw < MIN_PAINT_COLS || vh < MIN_PAINT_ROWS {
+            v.col_keyed("root", width: .Fill, height: .Fill, justify: .Center, align: .Center, background: th.sunken, padding: .x(1)) { v =>
+                v.text("${motif} TERMINAL PAINT STUDIO", foreground: th.accent.foreground, bold: true)
+                v.text("Need ${MIN_PAINT_COLS}x${MIN_PAINT_ROWS}+ terminal", foreground: th.title.foreground, bold: true)
+                v.text("Current: ${vw}x${vh} · artwork preserved", foreground: th.quiet.foreground)
+                v.text("Esc gallery · q quit", foreground: th.text.foreground)
+            }
+            return
+        }
+
+        let rail_w: u16 = if vw >= 104u16 { 20u16 } else { 16u16 }
+        let (_, _, cw, ch) = paint_viewport_rect(vw, vh)
+        let draw_w = std.num.min<u64>(cw, p.canvas_w)
+        let draw_h = std.num.min<u64>(ch, p.canvas_h)
+        let cur_cx = p.cur_px / 2i64
+        let cur_cy = p.cur_py / 4i64
+        let coord_s = if p.mode is .Braille {
+            "(${pad2(p.cur_px.to_u64())},${pad2(p.cur_py.to_u64())})"
+        } else {
+            "(${pad2(cur_cx.to_u64())},${pad2(cur_cy.to_u64())})"
+        }
+
+        // Precompute non-destructive live shape preview overlay (bounded to `draw_w x draw_h`)
+        let prev_kind = Vec.filled<u8>(draw_w * draw_h, 0u8)
+        let prev_dots = Vec.filled<u8>(draw_w * draw_h, 0u8)
+        if p.shape_preview {
+            let pts = rasterize_shape_points(p.tool, p.mode, p.anchor_px, p.anchor_py, p.last_px, p.last_py)
+            for i in 0..pts.len() {
+                let (qx, qy) = pts[i]
+                if p.mode is .Braille {
+                    if qx >= 0i64 && qy >= 0i64 && qx < (draw_w * 2u64).to_i64() && qy < (draw_h * 4u64).to_i64() {
+                        let cx = (qx / 2i64).to_u64()
+                        let cy = (qy / 4i64).to_u64()
+                        let idx = cy * draw_w + cx
+                        prev_kind[idx] = 2u8
+                        prev_dots[idx] = prev_dots[idx] | braille_dot_bit(qx % 2i64, qy % 4i64)
+                    }
+                } else {
+                    if qx >= 0i64 && qy >= 0i64 && qx.to_u64() < draw_w && qy.to_u64() < draw_h {
+                        prev_kind[qy.to_u64() * draw_w + qx.to_u64()] = 1u8
+                    }
+                }
+            }
+        }
+
+        let hud_gap: u8 = if vw >= 100u16 { 2u8 } else { 1u8 }
+        let ink_col = paint_ink_color(s.palette, p.ink, th, sec, depth)
+
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            // Row 0: Studio HUD bar (title, active mode/tool, cursor coords, undo/redo, live status)
+            v.row_keyed("paint_hud", width: .Fill, height: .fixed(1u16), gap: hud_gap, background: th.raised, padding: .x(1)) { v =>
+                let hud_title = if vw >= 104u16 { "${motif} PAINT STUDIO" } else { "${motif} PAINT" }
+                let mode_tag = if vw >= 104u16 {
+                    p.mode.label()
+                } else if p.mode is .Braille {
+                    "BRL"
+                } else {
+                    "UNI"
+                }
+                v.text(hud_title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                v.badge(mode_tag, pen_style(if p.mode is .Braille { th.warn } else { sec }, th.sunken, true))
+                v.badge(p.tool.label(), pen_style(th.accent, th.selected, true))
+                v.text(coord_s, foreground: th.quiet.foreground)
+                v.text("U:${p.undo_stack.len()} R:${p.redo_stack.len()}", foreground: th.quiet.foreground)
+                if p.key_pen_down {
+                    v.badge("PEN", pen_style(th.ok, th.sunken, true))
+                }
+                v.spacer(.Fill, .fixed(1u16))
+                let max_st: u64 = if vw >= 104u16 { 44u64 } else if p.key_pen_down { 25u64 } else { 32u64 }
+                v.text(pad_right_trunc(p.status_msg, max_st), foreground: th.text.foreground)
+            }
+
+            // Main Studio Stage: Left Clickable Tool & Swatch Rail + Right Big Usable Canvas
+            v.row_keyed("paint_stage", width: .Fill, height: .Fill, gap: 1, background: th.base) { v =>
+                // LEFT: Tools, Mode, Brush/Size, 8 Ink Swatches, Actions
+                v.col_keyed(
+                    "paint_rail",
+                    width: .fixed(rail_w),
+                    height: .Fill,
+                    background: th.raised,
+                    border: border,
+                    border_color: th.border,
+                    padding: .x(1),
+                ) { v =>
+                    // Mode toggle button
+                    let mode_lbl = if p.mode is .Braille {
+                        if vw >= 104u16 { "b Braille 2x4" } else { "b Braille" }
+                    } else {
+                        "b Unicode"
+                    }
+                    draw_rail_btn(mut v, "pm_mode", mode_lbl, p.mode is .Braille, Msg.PaintToggleMode, th, sec)
+
+                    // 6 Tools
+                    draw_rail_btn(mut v, "pt_brush", "1 Brush", p.tool is .Brush, Msg.PaintSetTool { index: 0u64 }, th, sec)
+                    draw_rail_btn(mut v, "pt_erase", "2 Eraser", p.tool is .Eraser, Msg.PaintSetTool { index: 1u64 }, th, sec)
+                    draw_rail_btn(mut v, "pt_line", "3 Line", p.tool is .Line, Msg.PaintSetTool { index: 2u64 }, th, sec)
+                    draw_rail_btn(mut v, "pt_rect", "4 Rect", p.tool is .Rect, Msg.PaintSetTool { index: 3u64 }, th, sec)
+                    draw_rail_btn(mut v, "pt_ellip", "5 Ellipse", p.tool is .Ellipse, Msg.PaintSetTool { index: 4u64 }, th, sec)
+                    draw_rail_btn(mut v, "pt_fill", "6 Fill", p.tool is .Fill, Msg.PaintSetTool { index: 5u64 }, th, sec)
+
+                    v.divider(foreground: th.border, border: .Single)
+
+                    // Brush Glyph & Size selectors
+                    let g_sym = paint_brush_glyph(p.glyph)
+                    draw_rail_btn(mut v, "pb_glyph", "g ${g_sym} ${paint_brush_name(p.glyph)}", false, Msg.PaintNextGlyph, th, sec)
+                    let sz_lbl = if p.brush_size >= 2u8 { "[] 2x Broad" } else { "[] 1x Fine" }
+                    draw_rail_btn(mut v, "pb_size", sz_lbl, p.brush_size >= 2u8, Msg.PaintToggleSize, th, sec)
+
+                    v.divider(foreground: th.border, border: .Single)
+
+                    // 8 Colorful Ink Swatches (2 rows x 4 clickable swatches)
+                    v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                        v.span("Ink ", pen_style(th.quiet, th.raised))
+                        v.span("██ #${p.ink + 1u8}", tui.Style { foreground: ink_col, background: th.raised, bold: true })
+                    }
+                    for srow in 0..2u8 {
+                        v.row_keyed("sw_r_${srow}", width: .Fill, height: .fixed(1u16), gap: 0, background: th.raised) { v =>
+                            for scol in 0..4u8 {
+                                let si: u8 = srow * 4u8 + scol
+                                let is_cur = p.ink == si
+                                let sc = paint_ink_color(s.palette, si, th, sec, depth)
+                                let sbg = if is_cur { th.selected } else { th.raised }
+                                let sym = if depth is .Mono {
+                                    if is_cur { "[${si + 1u8}]" } else { " ${si + 1u8} " }
+                                } else if is_cur {
+                                    "[■]"
+                                } else {
+                                    " ■ "
+                                }
+                                v.row_keyed("sw_${si}", height: .fixed(1u16), background: sbg) { v =>
+                                    v.on_click(Msg.PaintSetInk { index: si })
+                                    v.text(sym, foreground: sc, background: sbg, bold: is_cur)
+                                }
+                            }
+                        }
+                    }
+
+                    v.divider(foreground: th.border, border: .Single)
+
+                    // Actions (Undo, Redo, Export, Clear)
+                    draw_rail_btn(mut v, "pa_undo", "u Undo (${p.undo_stack.len()})", false, Msg.PaintUndo, th, sec)
+                    draw_rail_btn(mut v, "pa_redo", "y Redo (${p.redo_stack.len()})", false, Msg.PaintRedo, th, sec)
+                    draw_rail_btn(mut v, "pa_export", "x Export", false, Msg.PaintExport, th, sec)
+                    draw_rail_btn(mut v, "pa_clear", "k Clear", false, Msg.PaintClear, th, sec)
+                }
+
+                // RIGHT: Big Usable Drawing Canvas (`cw x ch` cells; `2*cw x 4*ch` Braille dots)
+                v.col_keyed(
+                    "paint_canvas",
+                    width: .Fill,
+                    height: .Fill,
+                    background: th.sunken,
+                    border: border,
+                    border_color: if p.dragging || p.shape_preview || p.key_pen_down { th.border_focus } else { th.border },
+                ) { v =>
+                    let run = std.text.with_capacity(cw * 4u64)
+                    for y in 0..ch {
+                        let in_y = y < draw_h
+                        let c_off = y * p.canvas_w
+                        let p_off = y * draw_w
+                        v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+                            let has_run = false
+                            let cur_fg = th.text.foreground
+                            let cur_bg = th.sunken
+                            let cur_bold = false
+                            let cur_dim = false
+                            run.clear()
+
+                            for x in 0..cw {
+                                let in_bounds = in_y && x < draw_w
+                                let cell = if in_bounds { p.cells[c_off + x] } else { PaintCell {} }
+                                let is_cursor = in_bounds && x.to_i64() == cur_cx && y.to_i64() == cur_cy
+                                let pk = if in_bounds { prev_kind[p_off + x] } else { 0u8 }
+                                let pd = if in_bounds { prev_dots[p_off + x] } else { 0u8 }
+
+                                let bg = if is_cursor { th.selected } else { th.sunken }
+                                let fg = th.faint.foreground
+                                let bold = false
+                                let dim = false
+                                let ch_kind: u8 = 0u8 // 0=str, 1=braille
+                                let out_str = " "
+                                let out_mask: u8 = 0u8
+
+                                if pk == 1u8 {
+                                    // Live Unicode shape preview
+                                    fg = ink_col
+                                    bold = true
+                                    bg = th.raised
+                                    out_str = paint_brush_glyph(p.glyph)
+                                } else if pk == 2u8 {
+                                    // Live 2x4 Braille shape preview (merged non-destructively over existing dots)
+                                    let base_d = if cell.kind is .Braille { cell.dots } else { 0u8 }
+                                    fg = ink_col
+                                    bold = true
+                                    bg = th.raised
+                                    ch_kind = 1u8
+                                    out_mask = base_d | pd
+                                } else if cell.kind is .Unicode {
+                                    fg = paint_ink_color(s.palette, cell.color, th, sec, depth)
+                                    bold = is_cursor
+                                    out_str = paint_brush_glyph(cell.glyph)
+                                } else if cell.kind is .Braille {
+                                    fg = paint_ink_color(s.palette, cell.color, th, sec, depth)
+                                    bold = is_cursor
+                                    ch_kind = 1u8
+                                    out_mask = cell.dots
+                                    // In Braille mode highlight the exact active sub-pixel dot on the cursor cell
+                                    if is_cursor && (p.mode is .Braille) {
+                                        let cbit = braille_dot_bit(p.cur_px % 2i64, p.cur_py % 4i64)
+                                        if (out_mask & cbit) == 0u8 {
+                                            out_mask = out_mask | cbit
+                                            fg = th.warn.foreground
+                                        }
+                                    }
+                                } else if is_cursor {
+                                    fg = th.warn.foreground
+                                    bold = true
+                                    if p.mode is .Braille {
+                                        ch_kind = 1u8
+                                        out_mask = braille_dot_bit(p.cur_px % 2i64, p.cur_py % 4i64)
+                                    } else {
+                                        out_str = "+"
+                                    }
+                                } else if p.show_grid && (x % 4u64) == 0u64 && (y % 2u64) == 0u64 {
+                                    fg = th.faint.foreground
+                                    dim = true
+                                    out_str = "·"
+                                }
+
+                                if has_run && (fg != cur_fg || bg != cur_bg || bold != cur_bold || dim != cur_dim) {
+                                    v.span(run, tui.Style { foreground: cur_fg, background: cur_bg, bold: cur_bold, dim: cur_dim })
+                                    run.clear()
+                                }
+                                cur_fg = fg
+                                cur_bg = bg
+                                cur_bold = bold
+                                cur_dim = dim
+                                has_run = true
+                                if ch_kind == 1u8 {
+                                    push_braille(mut run, out_mask)
+                                } else {
+                                    run.push(out_str)
+                                }
+                            }
+                            if run.len() > 0u64 {
+                                v.span(run, tui.Style { foreground: cur_fg, background: cur_bg, bold: cur_bold, dim: cur_dim })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom row: Discoverable controls strip (zero ellipses at 80x24 and 120x40+)
+            if vw >= 108u16 {
+                let hints: Vec<tui.kit.KeyHint> = [
+                    tui.kit.KeyHint { key: "Drag/Space", label: "draw" },
+                    tui.kit.KeyHint { key: "Enter", label: "pen" },
+                    tui.kit.KeyHint { key: "1-6", label: "tool" },
+                    tui.kit.KeyHint { key: "b", label: "braille" },
+                    tui.kit.KeyHint { key: "c", label: "ink" },
+                    tui.kit.KeyHint { key: "g", label: "brush" },
+                    tui.kit.KeyHint { key: "u/y", label: "undo/redo" },
+                    tui.kit.KeyHint { key: "x", label: "export" },
+                    tui.kit.KeyHint { key: "t", label: "theme" },
+                    tui.kit.KeyHint { key: "Esc", label: "gallery" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+                tui.kit.key_hints(mut v, "paint_hints", hints)
+            } else {
+                v.row_keyed("paint_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
+                    hint_pair(mut v, th, "Drag", "draw")
+                    hint_pair(mut v, th, "1-6", "tool")
+                    hint_pair(mut v, th, "b", "mode")
+                    hint_pair(mut v, th, "c", "ink")
+                    hint_pair(mut v, th, "g", "brush")
+                    hint_pair(mut v, th, "u/y", "undo")
+                    hint_pair(mut v, th, "x", "export")
+                    hint_pair(mut v, th, "Esc", "back")
+                    hint_pair(mut v, th, "q", "quit")
+                }
+            }
+        }
+    }
+}

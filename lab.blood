@@ -1,0 +1,1682 @@
+/// Full-screen interactive 3D Graphics Lab for the Blood TUI Widget Gallery.
+/// Six genuine 3D scenes rendered in pure Blood with perspective projection,
+/// depth handling, aspect correction, half-block pixel shading (Truecolor/C256),
+/// high-resolution Braille sub-cell wireframes (2w x 4h), and full Mono/C16 fallback.
+namespace blood_tui_demo
+
+pub const MIN_LAB_COLS: u16 = 56u16
+pub const MIN_LAB_ROWS: u16 = 18u16
+pub const LAB_SCENE_COUNT: u64 = 6u64
+
+pub const LAB_ZOOM_MIN: i64 = 50i64
+pub const LAB_ZOOM_MAX: i64 = 220i64
+pub const LAB_PITCH_MIN: i64 = -75i64
+pub const LAB_PITCH_MAX: i64 = 75i64
+
+/// The six interactive 3D Graphics Lab showcase scenes.
+@derive(Copy, std.Eq, std.Show)
+pub enum LabScene {
+    Mountains,
+    Cube,
+    Sphere,
+    Torus,
+    Wave,
+    Globe,
+}
+
+pub fn lab_scene_from_index(idx: u64) -> LabScene {
+    match idx % LAB_SCENE_COUNT {
+        0 => .Mountains,
+        1 => .Cube,
+        2 => .Sphere,
+        3 => .Torus,
+        4 => .Wave,
+        _ => .Globe,
+    }
+}
+
+pub fn LabScene.index(sc: LabScene) -> u64 {
+    match sc {
+        .Mountains => 0u64,
+        .Cube => 1u64,
+        .Sphere => 2u64,
+        .Torus => 3u64,
+        .Wave => 4u64,
+        .Globe => 5u64,
+    }
+}
+
+pub fn LabScene.name(sc: LabScene) -> str {
+    match sc {
+        .Mountains => "MOUNTAINS",
+        .Cube => "CUBE",
+        .Sphere => "SPHERE",
+        .Torus => "TORUS",
+        .Wave => "WAVE SURFACE",
+        .Globe => "GLOBE",
+    }
+}
+
+/// Curated default `(yaw_deg, pitch_deg, zoom_pct)` vantage per scene.
+pub fn lab_scene_defaults(sc: LabScene) -> (i64, i64, i64) {
+    match sc {
+        .Mountains => (0i64, 6i64, 100i64),
+        .Cube => (32i64, 22i64, 100i64),
+        .Sphere => (18i64, 20i64, 100i64),
+        .Torus => (24i64, 34i64, 100i64),
+        .Wave => (34i64, 30i64, 100i64),
+        .Globe => (18i64, 14i64, 100i64),
+    }
+}
+
+/// Interactive camera, scene, and simulation clock state for the 3D Graphics Lab.
+pub struct LabState {
+    pub scene: LabScene = .Mountains,
+    pub yaw_deg: i64 = 0i64,
+    pub pitch_deg: i64 = 6i64,
+    pub zoom_pct: i64 = 100i64,
+    pub paused: bool = false,
+    pub elapsed_ms: u64 = 0u64,
+    pub last_ns: u64 = 0u64,
+    pub last_ns_valid: bool = false,
+    pub seed: u64 = DEFAULT_FX_SEED,
+}
+
+pub fn LabState.new(seed: u64) -> LabState {
+    let (y, p, z) = lab_scene_defaults(.Mountains)
+    LabState {
+        scene: .Mountains,
+        yaw_deg: y,
+        pitch_deg: p,
+        zoom_pct: z,
+        seed: seed,
+    }
+}
+
+pub fn LabState.start(now_ns: u64, seed: u64) -> LabState {
+    let (y, p, z) = lab_scene_defaults(.Mountains)
+    LabState {
+        scene: .Mountains,
+        yaw_deg: y,
+        pitch_deg: p,
+        zoom_pct: z,
+        paused: false,
+        elapsed_ms: 0u64,
+        last_ns: now_ns,
+        last_ns_valid: true,
+        seed: seed,
+    }
+}
+
+/// Selects a scene directly and applies its curated camera vantage while preserving pause state.
+pub fn lab_select_scene(mut lab: LabState, sc: LabScene) {
+    lab.scene = sc
+    let (y, p, z) = lab_scene_defaults(sc)
+    lab.yaw_deg = y
+    lab.pitch_deg = p
+    lab.zoom_pct = z
+}
+
+/// Steps to the next (`+1`) or previous (`-1`) scene with wraparound.
+pub fn lab_step_scene(mut lab: LabState, delta: i64) {
+    let cur = lab.scene.index().to_i64()
+    let next = ((cur + delta) % LAB_SCENE_COUNT.to_i64() + LAB_SCENE_COUNT.to_i64()) % LAB_SCENE_COUNT.to_i64()
+    lab_select_scene(mut lab, lab_scene_from_index(next.to_u64()))
+}
+
+/// Adjusts camera yaw/pitch (works even while paused for inspection).
+pub fn lab_orbit(mut lab: LabState, dyaw: i64, dpitch: i64) {
+    lab.yaw_deg = ((lab.yaw_deg + dyaw) % 360i64 + 360i64) % 360i64
+    lab.pitch_deg = std.num.clamp<i64>(lab.pitch_deg + dpitch, LAB_PITCH_MIN, LAB_PITCH_MAX)
+}
+
+/// Adjusts camera zoom within bounded limits (`50%..220%`).
+pub fn lab_zoom(mut lab: LabState, delta_pct: i64) -> bool {
+    let next = std.num.clamp<i64>(lab.zoom_pct + delta_pct, LAB_ZOOM_MIN, LAB_ZOOM_MAX)
+    if next == lab.zoom_pct { return false }
+    lab.zoom_pct = next
+    true
+}
+
+/// Resets current scene's camera vantage, unpauses, and resets scene animation time.
+pub fn lab_reset(mut lab: LabState, now_ns: u64) {
+    let (y, p, z) = lab_scene_defaults(lab.scene)
+    lab.yaw_deg = y
+    lab.pitch_deg = p
+    lab.zoom_pct = z
+    lab.paused = false
+    lab.elapsed_ms = 0u64
+    lab.last_ns = now_ns
+    lab.last_ns_valid = true
+}
+
+/// Advances scene time safely with bounded catch-up, freezing when paused or undersized.
+pub fn step_lab(mut lab: LabState, now_ns: u64, cols: u16, rows: u16) {
+    if !lab.last_ns_valid {
+        lab.last_ns = now_ns
+        lab.last_ns_valid = true
+        return
+    }
+    if now_ns <= lab.last_ns { return }
+    let raw_ms = (now_ns - lab.last_ns) / 1_000_000u64
+    if raw_ms == 0u64 { return }
+    lab.last_ns += raw_ms * 1_000_000u64
+
+    if lab.paused || cols < MIN_LAB_COLS || rows < MIN_LAB_ROWS {
+        return
+    }
+    let dt_ms = std.num.min<u64>(raw_ms, 120u64)
+    lab.elapsed_ms += dt_ms
+}
+
+// ============================================================================
+// Color Math & Theme-Aware 3D Palettes (All 8 Themes + Truecolor / C256 / Mono)
+// ============================================================================
+
+@derive(Copy)
+priv struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+priv fn rgb_lerp(a: Rgb, b: Rgb, t_in: f64) -> Rgb {
+    let t = t_in.clamp(0.0, 1.0)
+    let r = (a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * t).clamp(0.0, 255.0).to_u8()
+    let g = (a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * t).clamp(0.0, 255.0).to_u8()
+    let bl = (a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * t).clamp(0.0, 255.0).to_u8()
+    Rgb { r, g, b: bl }
+}
+
+priv fn rgb_scale(c: Rgb, f: f64) -> Rgb {
+    Rgb {
+        r: (c.r.to_f64() * f).clamp(0.0, 255.0).to_u8(),
+        g: (c.g.to_f64() * f).clamp(0.0, 255.0).to_u8(),
+        b: (c.b.to_f64() * f).clamp(0.0, 255.0).to_u8(),
+    }
+}
+
+priv fn rgb_luma(c: Rgb) -> f64 {
+    (c.r.to_f64() * 0.299 + c.g.to_f64() * 0.587 + c.b.to_f64() * 0.114) / 255.0
+}
+
+priv fn pack_rgb(c: Rgb, depth: std.sys.ColorDepth) -> ui.tokens.PackedColor {
+    match depth {
+        .Truecolor => {
+            let hx = (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+            ui.tokens.PackedColor.hex(hx)
+        },
+        .C256 => {
+            let dr = if c.r >= c.g { c.r - c.g } else { c.g - c.r }
+            let dg = if c.g >= c.b { c.g - c.b } else { c.b - c.g }
+            if dr <= 10u8 && dg <= 10u8 {
+                let avg = (c.r.to_u32() + c.g.to_u32() + c.b.to_u32()) / 3u32
+                if avg < 8u32 {
+                    ui.tokens.PackedColor.palette(16u8)
+                } else if avg > 246u32 {
+                    ui.tokens.PackedColor.palette(231u8)
+                } else {
+                    let gi = ((avg - 8u32) * 23u32) / 238u32
+                    ui.tokens.PackedColor.palette((232u32 + gi).to_u8())
+                }
+            } else {
+                let ri = (c.r.to_u32() * 5u32 + 127u32) / 255u32
+                let gi = (c.g.to_u32() * 5u32 + 127u32) / 255u32
+                let bi = (c.b.to_u32() * 5u32 + 127u32) / 255u32
+                ui.tokens.PackedColor.palette((16u32 + 36u32 * ri + 6u32 * gi + bi).to_u8())
+            }
+        },
+        _ => ui.tokens.PackedColor.hex(0u32),
+    }
+}
+
+@derive(Copy)
+priv struct LabPalette {
+    sky_top: Rgb,
+    sky_mid: Rgb,
+    sky_hor: Rgb,
+    sun_core: Rgb,
+    sun_halo: Rgb,
+    water: Rgb,
+    valley: Rgb,
+    cliff_lit: Rgb,
+    cliff_shd: Rgb,
+    snow: Rgb,
+    glint: Rgb,
+    wire0: Rgb,
+    wire1: Rgb,
+    wire2: Rgb,
+    wire3: Rgb,
+    wire4: Rgb,
+    ocean_deep: Rgb,
+    ocean_lit: Rgb,
+    land_low: Rgb,
+    land_hi: Rgb,
+    ice: Rgb,
+    twilight: Rgb,
+    city: Rgb,
+    space_bg: Rgb,
+}
+
+priv fn lab_palette(p: Palette) -> LabPalette {
+    match p {
+        .Crimson => LabPalette {
+            sky_top: rgb(14u8, 16u8, 36u8),
+            sky_mid: rgb(52u8, 34u8, 66u8),
+            sky_hor: rgb(214u8, 112u8, 86u8),
+            sun_core: rgb(255u8, 244u8, 198u8),
+            sun_halo: rgb(255u8, 146u8, 82u8),
+            water: rgb(28u8, 66u8, 108u8),
+            valley: rgb(36u8, 92u8, 76u8),
+            cliff_lit: rgb(198u8, 104u8, 74u8),
+            cliff_shd: rgb(42u8, 34u8, 62u8),
+            snow: rgb(246u8, 236u8, 234u8),
+            glint: rgb(255u8, 232u8, 152u8),
+            wire0: rgb(58u8, 48u8, 82u8),
+            wire1: rgb(124u8, 62u8, 96u8),
+            wire2: rgb(218u8, 78u8, 82u8),
+            wire3: rgb(255u8, 158u8, 88u8),
+            wire4: rgb(255u8, 244u8, 196u8),
+            ocean_deep: rgb(16u8, 42u8, 92u8),
+            ocean_lit: rgb(36u8, 108u8, 178u8),
+            land_low: rgb(56u8, 148u8, 84u8),
+            land_hi: rgb(192u8, 152u8, 88u8),
+            ice: rgb(240u8, 246u8, 255u8),
+            twilight: rgb(236u8, 114u8, 74u8),
+            city: rgb(255u8, 214u8, 102u8),
+            space_bg: rgb(10u8, 12u8, 22u8),
+        },
+        .Emerald => LabPalette {
+            sky_top: rgb(10u8, 26u8, 34u8),
+            sky_mid: rgb(22u8, 64u8, 72u8),
+            sky_hor: rgb(118u8, 206u8, 162u8),
+            sun_core: rgb(244u8, 255u8, 218u8),
+            sun_halo: rgb(116u8, 240u8, 164u8),
+            water: rgb(16u8, 78u8, 96u8),
+            valley: rgb(22u8, 112u8, 72u8),
+            cliff_lit: rgb(74u8, 184u8, 126u8),
+            cliff_shd: rgb(20u8, 52u8, 54u8),
+            snow: rgb(228u8, 252u8, 240u8),
+            glint: rgb(214u8, 255u8, 142u8),
+            wire0: rgb(24u8, 64u8, 58u8),
+            wire1: rgb(36u8, 122u8, 92u8),
+            wire2: rgb(54u8, 198u8, 124u8),
+            wire3: rgb(146u8, 244u8, 114u8),
+            wire4: rgb(242u8, 255u8, 210u8),
+            ocean_deep: rgb(12u8, 48u8, 68u8),
+            ocean_lit: rgb(26u8, 126u8, 146u8),
+            land_low: rgb(42u8, 174u8, 96u8),
+            land_hi: rgb(168u8, 214u8, 108u8),
+            ice: rgb(232u8, 255u8, 246u8),
+            twilight: rgb(114u8, 218u8, 152u8),
+            city: rgb(216u8, 255u8, 122u8),
+            space_bg: rgb(8u8, 16u8, 20u8),
+        },
+        .Amber => LabPalette {
+            sky_top: rgb(22u8, 16u8, 22u8),
+            sky_mid: rgb(74u8, 42u8, 32u8),
+            sky_hor: rgb(238u8, 158u8, 72u8),
+            sun_core: rgb(255u8, 248u8, 204u8),
+            sun_halo: rgb(255u8, 176u8, 64u8),
+            water: rgb(52u8, 64u8, 86u8),
+            valley: rgb(92u8, 72u8, 36u8),
+            cliff_lit: rgb(224u8, 148u8, 64u8),
+            cliff_shd: rgb(58u8, 36u8, 30u8),
+            snow: rgb(255u8, 240u8, 208u8),
+            glint: rgb(255u8, 232u8, 118u8),
+            wire0: rgb(72u8, 48u8, 32u8),
+            wire1: rgb(138u8, 78u8, 36u8),
+            wire2: rgb(218u8, 134u8, 42u8),
+            wire3: rgb(252u8, 194u8, 78u8),
+            wire4: rgb(255u8, 246u8, 204u8),
+            ocean_deep: rgb(28u8, 44u8, 74u8),
+            ocean_lit: rgb(54u8, 102u8, 138u8),
+            land_low: rgb(164u8, 126u8, 54u8),
+            land_hi: rgb(236u8, 178u8, 84u8),
+            ice: rgb(255u8, 244u8, 222u8),
+            twilight: rgb(246u8, 142u8, 54u8),
+            city: rgb(255u8, 224u8, 108u8),
+            space_bg: rgb(14u8, 10u8, 12u8),
+        },
+        .Cobalt => LabPalette {
+            sky_top: rgb(10u8, 18u8, 46u8),
+            sky_mid: rgb(26u8, 52u8, 112u8),
+            sky_hor: rgb(110u8, 176u8, 236u8),
+            sun_core: rgb(252u8, 250u8, 226u8),
+            sun_halo: rgb(136u8, 206u8, 255u8),
+            water: rgb(22u8, 68u8, 138u8),
+            valley: rgb(32u8, 96u8, 102u8),
+            cliff_lit: rgb(102u8, 166u8, 232u8),
+            cliff_shd: rgb(24u8, 38u8, 78u8),
+            snow: rgb(238u8, 246u8, 255u8),
+            glint: rgb(255u8, 226u8, 136u8),
+            wire0: rgb(32u8, 52u8, 98u8),
+            wire1: rgb(46u8, 104u8, 178u8),
+            wire2: rgb(62u8, 174u8, 242u8),
+            wire3: rgb(132u8, 226u8, 255u8),
+            wire4: rgb(255u8, 240u8, 184u8),
+            ocean_deep: rgb(14u8, 44u8, 108u8),
+            ocean_lit: rgb(34u8, 118u8, 204u8),
+            land_low: rgb(52u8, 158u8, 106u8),
+            land_hi: rgb(176u8, 172u8, 114u8),
+            ice: rgb(240u8, 248u8, 255u8),
+            twilight: rgb(124u8, 186u8, 252u8),
+            city: rgb(255u8, 218u8, 112u8),
+            space_bg: rgb(8u8, 12u8, 26u8),
+        },
+        .Ivory => LabPalette {
+            sky_top: rgb(94u8, 138u8, 196u8),
+            sky_mid: rgb(164u8, 196u8, 226u8),
+            sky_hor: rgb(244u8, 230u8, 204u8),
+            sun_core: rgb(255u8, 252u8, 224u8),
+            sun_halo: rgb(250u8, 196u8, 126u8),
+            water: rgb(54u8, 116u8, 166u8),
+            valley: rgb(68u8, 128u8, 86u8),
+            cliff_lit: rgb(186u8, 126u8, 84u8),
+            cliff_shd: rgb(74u8, 86u8, 112u8),
+            snow: rgb(252u8, 250u8, 246u8),
+            glint: rgb(255u8, 214u8, 116u8),
+            wire0: rgb(156u8, 164u8, 178u8),
+            wire1: rgb(96u8, 124u8, 156u8),
+            wire2: rgb(42u8, 104u8, 146u8),
+            wire3: rgb(184u8, 68u8, 46u8),
+            wire4: rgb(118u8, 22u8, 22u8),
+            ocean_deep: rgb(34u8, 78u8, 138u8),
+            ocean_lit: rgb(64u8, 144u8, 204u8),
+            land_low: rgb(72u8, 154u8, 88u8),
+            land_hi: rgb(194u8, 152u8, 92u8),
+            ice: rgb(248u8, 250u8, 252u8),
+            twilight: rgb(224u8, 122u8, 76u8),
+            city: rgb(255u8, 204u8, 84u8),
+            space_bg: rgb(236u8, 232u8, 224u8),
+        },
+        .AuroraIce => LabPalette {
+            sky_top: rgb(6u8, 22u8, 34u8),
+            sky_mid: rgb(16u8, 66u8, 84u8),
+            sky_hor: rgb(96u8, 226u8, 208u8),
+            sun_core: rgb(240u8, 255u8, 255u8),
+            sun_halo: rgb(96u8, 242u8, 226u8),
+            water: rgb(12u8, 62u8, 88u8),
+            valley: rgb(18u8, 102u8, 114u8),
+            cliff_lit: rgb(78u8, 214u8, 228u8),
+            cliff_shd: rgb(16u8, 42u8, 64u8),
+            snow: rgb(238u8, 254u8, 255u8),
+            glint: rgb(148u8, 255u8, 226u8),
+            wire0: rgb(22u8, 60u8, 78u8),
+            wire1: rgb(32u8, 116u8, 144u8),
+            wire2: rgb(56u8, 204u8, 220u8),
+            wire3: rgb(118u8, 244u8, 204u8),
+            wire4: rgb(242u8, 255u8, 255u8),
+            ocean_deep: rgb(10u8, 42u8, 66u8),
+            ocean_lit: rgb(26u8, 128u8, 162u8),
+            land_low: rgb(52u8, 196u8, 174u8),
+            land_hi: rgb(156u8, 236u8, 238u8),
+            ice: rgb(242u8, 255u8, 255u8),
+            twilight: rgb(104u8, 240u8, 206u8),
+            city: rgb(198u8, 255u8, 238u8),
+            space_bg: rgb(6u8, 16u8, 24u8),
+        },
+        .NeonDusk => LabPalette {
+            sky_top: rgb(22u8, 10u8, 42u8),
+            sky_mid: rgb(88u8, 28u8, 112u8),
+            sky_hor: rgb(255u8, 96u8, 168u8),
+            sun_core: rgb(255u8, 238u8, 186u8),
+            sun_halo: rgb(255u8, 112u8, 162u8),
+            water: rgb(48u8, 22u8, 86u8),
+            valley: rgb(74u8, 28u8, 108u8),
+            cliff_lit: rgb(244u8, 88u8, 166u8),
+            cliff_shd: rgb(38u8, 18u8, 64u8),
+            snow: rgb(255u8, 214u8, 188u8),
+            glint: rgb(255u8, 192u8, 118u8),
+            wire0: rgb(58u8, 30u8, 94u8),
+            wire1: rgb(124u8, 52u8, 166u8),
+            wire2: rgb(214u8, 72u8, 204u8),
+            wire3: rgb(255u8, 96u8, 168u8),
+            wire4: rgb(255u8, 208u8, 146u8),
+            ocean_deep: rgb(30u8, 16u8, 68u8),
+            ocean_lit: rgb(82u8, 44u8, 152u8),
+            land_low: rgb(206u8, 76u8, 188u8),
+            land_hi: rgb(255u8, 152u8, 126u8),
+            ice: rgb(255u8, 232u8, 248u8),
+            twilight: rgb(255u8, 108u8, 158u8),
+            city: rgb(255u8, 212u8, 124u8),
+            space_bg: rgb(16u8, 8u8, 28u8),
+        },
+        // Vampire Blood Red: strictly obsidian/charcoal, oxblood, bright scarlet, silver-grey, sparse candle-yellow
+        .BloodRed => LabPalette {
+            sky_top: rgb(12u8, 10u8, 12u8),
+            sky_mid: rgb(44u8, 12u8, 18u8),
+            sky_hor: rgb(146u8, 24u8, 34u8),
+            sun_core: rgb(246u8, 208u8, 96u8),
+            sun_halo: rgb(224u8, 38u8, 48u8),
+            water: rgb(28u8, 10u8, 14u8),
+            valley: rgb(46u8, 18u8, 22u8),
+            cliff_lit: rgb(218u8, 38u8, 48u8),
+            cliff_shd: rgb(28u8, 22u8, 26u8),
+            snow: rgb(218u8, 212u8, 216u8),
+            glint: rgb(242u8, 201u8, 76u8),
+            wire0: rgb(52u8, 38u8, 42u8),
+            wire1: rgb(118u8, 26u8, 34u8),
+            wire2: rgb(196u8, 34u8, 46u8),
+            wire3: rgb(244u8, 72u8, 80u8),
+            wire4: rgb(242u8, 201u8, 76u8),
+            ocean_deep: rgb(18u8, 12u8, 16u8),
+            ocean_lit: rgb(62u8, 18u8, 24u8),
+            land_low: rgb(138u8, 26u8, 34u8),
+            land_hi: rgb(218u8, 46u8, 56u8),
+            ice: rgb(212u8, 206u8, 210u8),
+            twilight: rgb(232u8, 62u8, 52u8),
+            city: rgb(242u8, 201u8, 76u8),
+            space_bg: rgb(10u8, 8u8, 10u8),
+        },
+    }
+}
+
+priv fn lab_wire_style(
+    tier: u8,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    bg: ui.tokens.PackedColor,
+    depth: std.sys.ColorDepth,
+    is_vamp: bool,
+) -> tui.Style {
+    match depth {
+        .Truecolor | .C256 => {
+            let c = match tier {
+                0u8 => lp.wire0,
+                1u8 => lp.wire1,
+                2u8 => lp.wire2,
+                3u8 => lp.wire3,
+                _ => lp.wire4,
+            }
+            tui.Style {
+                foreground: pack_rgb(c, depth),
+                background: bg,
+                bold: tier >= 3u8,
+                dim: tier == 0u8,
+            }
+        },
+        _ => match tier {
+            0u8 => tui.Style { foreground: th.faint.foreground, background: bg, attributes: th.faint.attributes, dim: true },
+            1u8 => tui.Style { foreground: th.quiet.foreground, background: bg, attributes: th.quiet.attributes },
+            2u8 => {
+                let pen = if is_vamp { th.accent } else { sec }
+                tui.Style { foreground: pen.foreground, background: bg, attributes: pen.attributes }
+            },
+            3u8 => tui.Style { foreground: th.accent.foreground, background: bg, attributes: th.accent.attributes, bold: true },
+            _ => tui.Style { foreground: th.warn.foreground, background: bg, attributes: th.warn.attributes, bold: true },
+        },
+    }
+}
+
+// ============================================================================
+// High-Resolution Braille 3D Canvas (2w x 4h Dots + Per-Cell Z-Buffer)
+// ============================================================================
+
+priv struct BrailleCanvas {
+    w: u64,
+    h: u64,
+    pw: i64,
+    ph: i64,
+    masks: Vec<u8>,
+    zbuf: Vec<f64>,
+    tbuf: Vec<u8>,
+}
+
+priv fn BrailleCanvas.new(w: u64, h: u64) -> BrailleCanvas {
+    let n = w * h
+    BrailleCanvas {
+        w,
+        h,
+        pw: (w * 2u64).to_i64(),
+        ph: (h * 4u64).to_i64(),
+        masks: Vec.filled<u8>(n, 0u8),
+        zbuf: Vec.filled<f64>(n, -1.0e9),
+        tbuf: Vec.filled<u8>(n, 0u8),
+    }
+}
+
+priv fn BrailleCanvas.plot(mut c: BrailleCanvas, px: i64, py: i64, z: f64, tier: u8) {
+    if px < 0i64 || py < 0i64 || px >= c.pw || py >= c.ph { return }
+    let cx = (px / 2i64).to_u64()
+    let cy = (py / 4i64).to_u64()
+    let dx = px % 2i64
+    let dy = py % 4i64
+    let bit: u8 = if dx == 0i64 {
+        match dy { 0 => 0x01u8, 1 => 0x02u8, 2 => 0x04u8, _ => 0x40u8 }
+    } else {
+        match dy { 0 => 0x08u8, 1 => 0x10u8, 2 => 0x20u8, _ => 0x80u8 }
+    }
+    let idx = cy * c.w + cx
+    c.masks[idx] = c.masks[idx] | bit
+    if z >= c.zbuf[idx] {
+        c.zbuf[idx] = z
+        c.tbuf[idx] = tier
+    }
+}
+
+/// Draws a continuous 3D line segment onto the Braille canvas with interpolated depth & shading.
+priv fn BrailleCanvas.line3d(
+    mut c: BrailleCanvas,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    z_near: f64,
+    z_far: f64,
+    min_tier: u8,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let adx = dx.abs()
+    let ady = dy.abs()
+    let steps_f = if adx >= ady { adx } else { ady }
+    let steps = std.num.clamp<i64>(steps_f.to_i64(), 1i64, 512i64)
+    let inv = 1.0 / steps.to_f64()
+    let z_span = if (z_near - z_far).abs() > 0.001 { z_near - z_far } else { 1.0 }
+    for i in 0..=steps {
+        let t = i.to_f64() * inv
+        let px = (x0 + dx * t + 0.5).to_i64()
+        let py = (y0 + dy * t + 0.5).to_i64()
+        let z = z0 + (z1 - z0) * t
+        let zn = ((z - z_far) / z_span).clamp(0.0, 1.0)
+        let raw_tier = (zn * 4.2).clamp(0.0, 4.0).to_u8()
+        let tier = if raw_tier > min_tier { raw_tier } else { min_tier }
+        c.plot(px, py, z, tier)
+    }
+}
+
+/// Draws a bright 2x2 sub-pixel vertex highlight dot.
+priv fn BrailleCanvas.vertex_dot(mut c: BrailleCanvas, x: f64, y: f64, z: f64, tier: u8) {
+    let px = (x + 0.5).to_i64()
+    let py = (y + 0.5).to_i64()
+    c.plot(px, py, z + 0.25, tier)
+    c.plot(px + 1i64, py, z + 0.25, tier)
+    c.plot(px, py + 1i64, z + 0.25, tier)
+}
+
+/// Emits the Braille canvas into `v` with run-length-batched styles and a subtle optional star backdrop.
+priv fn BrailleCanvas.emit(
+    c: BrailleCanvas,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    is_vamp: bool,
+    seed: u64,
+    mut v: tui.View<Msg>,
+) {
+    let bg = th.sunken
+    let run = std.text.with_capacity(c.w * 3u64)
+    for cy in 0..c.h {
+        v.rich(width: .Fill, height: .fixed(1u16), background: bg) { v =>
+            let cur_tier: u8 = 255u8
+            run.clear()
+            for cx in 0..c.w {
+                let idx = cy * c.w + cx
+                let m = c.masks[idx]
+                let tier: u8 = if m != 0u8 { c.tbuf[idx] } else { 0u8 }
+                if tier != cur_tier && run.len() > 0u64 {
+                    v.span(run, lab_wire_style(cur_tier, lp, th, sec, bg, depth, is_vamp))
+                    run.clear()
+                }
+                cur_tier = tier
+                if m != 0u8 {
+                    push_braille(mut run, m)
+                } else {
+                    let sh = splitmix64(seed ^ (cx.wrapping_mul(0x9E37_79B9u64) ^ cy.wrapping_mul(0xBF58_476Du64)))
+                    if (sh % 97u64) == 0u64 {
+                        run.push("·")
+                    } else {
+                        run.push(" ")
+                    }
+                }
+            }
+            if run.len() > 0u64 {
+                v.span(run, lab_wire_style(cur_tier, lp, th, sec, bg, depth, is_vamp))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3D Transform & Perspective Projection Helpers
+// ============================================================================
+
+@derive(Copy)
+priv struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// Applies camera yaw (around Y) then pitch (around X).
+priv fn rotate_yx(pt: Vec3, sy: f64, cy: f64, sp: f64, cp: f64) -> Vec3 {
+    let x1 = pt.x * cy + pt.z * sy
+    let z1 = -pt.x * sy + pt.z * cy
+    let y2 = pt.y * cp - z1 * sp
+    let z2 = pt.y * sp + z1 * cp
+    Vec3 { x: x1, y: y2, z: z2 }
+}
+
+/// Projects rotated 3D point onto Braille canvas (`+z` toward viewer, `cam_dist > z`).
+priv fn project_braille(
+    pt: Vec3,
+    cam_dist: f64,
+    scale: f64,
+    cx: f64,
+    cy: f64,
+) -> (f64, f64, f64) {
+    let denom = std.f64.max(0.45, cam_dist - pt.z)
+    let k = scale / denom
+    // Braille dots are 2x4 per ~1:2 terminal cell -> nearly square (0.96 fine-tunes visual circle)
+    (cx + pt.x * k, cy - pt.y * k * 0.96, pt.z)
+}
+
+// ============================================================================
+// Half-Block Full-Color Pixel Emitter (`▀` = top fg / bottom bg) + Mono Fallback
+// ============================================================================
+
+priv fn emit_halfblock_pixels(
+    pixels: Vec<Rgb>,
+    w: u64,
+    rows: u64,
+    depth: std.sys.ColorDepth,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    is_vamp: bool,
+    mut v: tui.View<Msg>,
+) {
+    let is_hi_color = (depth is .Truecolor) || (depth is .C256)
+    let run = std.text.with_capacity(w * 3u64)
+
+    if is_hi_color {
+        for r in 0..rows {
+            let top_row = (r * 2u64) * w
+            let bot_row = (r * 2u64 + 1u64) * w
+            v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+                let has_run = false
+                let cur_fg = ui.tokens.PackedColor.hex(0u32)
+                let cur_bg = ui.tokens.PackedColor.hex(0u32)
+                run.clear()
+                for x in 0..w {
+                    let fg = pack_rgb(pixels[top_row + x], depth)
+                    let bg = pack_rgb(pixels[bot_row + x], depth)
+                    if has_run && (fg != cur_fg || bg != cur_bg) {
+                        v.span(run, tui.Style { foreground: cur_fg, background: cur_bg })
+                        run.clear()
+                    }
+                    cur_fg = fg
+                    cur_bg = bg
+                    has_run = true
+                    run.push("▀")
+                }
+                if run.len() > 0u64 {
+                    v.span(run, tui.Style { foreground: cur_fg, background: cur_bg })
+                }
+            }
+        }
+    } else {
+        // High-contrast luminance-shaded glyph fallback for Mono and C16 terminals
+        for r in 0..rows {
+            let top_row = (r * 2u64) * w
+            let bot_row = (r * 2u64 + 1u64) * w
+            v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+                let cur_tier: u8 = 255u8
+                run.clear()
+                for x in 0..w {
+                    let l_top = rgb_luma(pixels[top_row + x])
+                    let l_bot = rgb_luma(pixels[bot_row + x])
+                    let l = (l_top + l_bot) * 0.5
+                    let diff = (l_top - l_bot).abs()
+                    let (gl, tier): (str, u8) = if l >= 0.84 {
+                        ("█", 4u8)
+                    } else if l >= 0.66 {
+                        ("▓", 4u8)
+                    } else if l >= 0.48 {
+                        ("▒", 3u8)
+                    } else if l >= 0.30 {
+                        (if diff > 0.14 { "▄" } else { "░" }, 2u8)
+                    } else if l >= 0.16 {
+                        ("·", 1u8)
+                    } else {
+                        (" ", 0u8)
+                    }
+                    if tier != cur_tier && run.len() > 0u64 {
+                        let st = mono_shade_style(cur_tier, th, sec, is_vamp)
+                        v.span(run, st)
+                        run.clear()
+                    }
+                    cur_tier = tier
+                    run.push(gl)
+                }
+                if run.len() > 0u64 {
+                    v.span(run, mono_shade_style(cur_tier, th, sec, is_vamp))
+                }
+            }
+        }
+    }
+}
+
+priv fn mono_shade_style(tier: u8, th: tui.Theme, sec: tui.InkPen, is_vamp: bool) -> tui.Style {
+    match tier {
+        4u8 => tui.Style { foreground: th.title.foreground, background: th.sunken, attributes: th.title.attributes, bold: true },
+        3u8 => tui.Style { foreground: th.accent.foreground, background: th.sunken, attributes: th.accent.attributes, bold: true },
+        2u8 => {
+            let pen = if is_vamp { th.warn } else { sec }
+            tui.Style { foreground: pen.foreground, background: th.sunken, attributes: pen.attributes }
+        },
+        1u8 => tui.Style { foreground: th.quiet.foreground, background: th.sunken, attributes: th.quiet.attributes, dim: true },
+        _ => tui.Style { foreground: th.faint.foreground, background: th.sunken, attributes: th.faint.attributes, dim: true },
+    }
+}
+
+// ============================================================================
+// Scene 1: Procedural 3D Alpine Mountains (Heightfield + Perspective Occlusion)
+// ============================================================================
+
+priv fn hash2_f64(ix: i64, iz: i64, seed: u64) -> f64 {
+    let h = splitmix64(
+        seed ^ ix.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ iz.to_u64().wrapping_mul(0xBF58_476D_1CE4_E5B9u64),
+    )
+    ((h >> 40u64).to_f64()) / 16_777_215.0
+}
+
+priv fn vnoise2(x: f64, z: f64, seed: u64) -> f64 {
+    let ix = std.f64.floor(x).to_i64()
+    let iz = std.f64.floor(z).to_i64()
+    let fx = x - ix.to_f64()
+    let fz = z - iz.to_f64()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uz = fz * fz * (3.0 - 2.0 * fz)
+    let n00 = hash2_f64(ix, iz, seed)
+    let n10 = hash2_f64(ix + 1i64, iz, seed)
+    let n01 = hash2_f64(ix, iz + 1i64, seed)
+    let n11 = hash2_f64(ix + 1i64, iz + 1i64, seed)
+    let nx0 = n00 + (n10 - n00) * ux
+    let nx1 = n01 + (n11 - n01) * ux
+    nx0 + (nx1 - nx0) * uz
+}
+
+/// 4-octave ridged multifractal alpine landscape with a carved central glacier valley
+/// flanked by towering layered cathedral massifs.
+priv fn terrain_height(wx: f64, wz: f64, seed: u64) -> f64 {
+    let n0 = vnoise2(wx * 0.105, wz * 0.105, seed ^ 0x1111u64)
+    let r0 = 1.0 - (n0 * 2.0 - 1.0).abs()
+    let m0 = r0 * r0
+
+    let n1 = vnoise2(wx * 0.235 + 17.3, wz * 0.235 - 9.1, seed ^ 0x2222u64)
+    let r1 = 1.0 - (n1 * 2.0 - 1.0).abs()
+    let m1 = r1 * r1 * (0.38 + 0.62 * m0)
+
+    let n2 = vnoise2(wx * 0.51 - 6.7, wz * 0.51 + 21.4, seed ^ 0x3333u64)
+    let r2 = 1.0 - (n2 * 2.0 - 1.0).abs()
+    let m2 = r2 * r2 * (0.32 + 0.68 * m1)
+
+    let n3 = vnoise2(wx * 1.12 + 3.1, wz * 1.12 + 4.8, seed ^ 0x4444u64)
+    let m3 = (1.0 - (n3 * 2.0 - 1.0).abs()) * 0.22
+
+    // Winding central alpine valley opening a scenic vista toward towering flanking ridges
+    let valley_center = std.f64.sin(wz * 0.115) * 2.4 + std.f64.cos(wz * 0.052) * 1.3
+    let vdist = (wx - valley_center).abs()
+    let v_wall = ((vdist - 0.7) / 6.8).clamp(0.0, 1.0)
+    let valley_shape = v_wall * v_wall * (3.0 - 2.0 * v_wall)
+
+    // Layered iconic silhouettes: dramatic shoulders flanking the valley + soaring distant peaks
+    let base = m0 * 2.85 + m1 * 1.35 + m2 * 0.52 + m3
+    let sculpted = 0.24 + base * (0.34 + 0.88 * valley_shape) + valley_shape * 0.85
+    sculpted
+}
+
+priv fn render_mountains(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let hp = rows * 2u64
+    let pixels = Vec.filled<Rgb>(w * hp, lp.sky_top)
+    let wf = w.to_f64()
+    let hf = hp.to_f64()
+    let t = lab.elapsed_ms.to_f64() * 0.001
+
+    let yaw = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0)
+    let pitch = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0)
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+
+    // Camera glides smoothly down the winding alpine valley
+    let cam_z = t * 1.45
+    let cam_x = std.f64.sin((cam_z + 3.0) * 0.115) * 1.7 + std.f64.cos((cam_z + 3.0) * 0.052) * 0.9
+    let ground_here = terrain_height(cam_x, cam_z, lab.seed)
+    let cam_y = std.f64.max(ground_here + 1.55, 2.75)
+
+    // Perspective focal length & horizon line driven by pitch and zoom
+    let focal = 0.95 * zoom
+    let hor_y = hf * (0.44 + std.f64.sin(pitch) * 0.58)
+    let v_scale = hf * 0.72 * zoom
+
+    // Directional sunlight vector (upper-right-front) for sculpted lit & shadowed mountain facets
+    let sun_az = 0.34
+    let sun_el = 0.24
+    let sun_lx = 0.62
+    let sun_ly = 0.66
+    let sun_lz = 0.42
+
+    // 1. Paint layered atmospheric sky dome, subtle stars, aurora/sunset glow, and sun / blood moon
+    let sun_rel = sun_az - yaw
+    let sun_delta = std.f64.atan2(std.f64.sin(sun_rel), std.f64.cos(sun_rel))
+    let sun_px = wf * 0.5 + (sun_delta / 1.15) * wf * 0.5 * zoom
+    let sun_py = hor_y - sun_el * hf * 0.78 * zoom
+    let sun_rad = std.f64.max(2.0, hf * 0.085 * zoom)
+    let is_aurora = palette is .AuroraIce
+    let is_blood = palette is .BloodRed
+
+    for py in 0..hp {
+        let pyf = py.to_f64()
+        let sky_u = ((hor_y - pyf) / std.f64.max(4.0, hor_y)).clamp(0.0, 1.0)
+        let sky_base = if sky_u < 0.38 {
+            rgb_lerp(lp.sky_hor, lp.sky_mid, sky_u / 0.38)
+        } else {
+            rgb_lerp(lp.sky_mid, lp.sky_top, (sky_u - 0.38) / 0.62)
+        }
+        let row_off = py * w
+        for sx in 0..w {
+            let sxf = sx.to_f64()
+            let col = sky_base
+
+            // Subtle aurora curtains in AuroraIce sky
+            if is_aurora && sky_u > 0.16 && sky_u < 0.85 {
+                let wave = std.f64.sin(sxf * 0.13 + t * 0.9 + sky_u * 3.8) * std.f64.cos(sxf * 0.06 - t * 0.4)
+                if wave > 0.35 {
+                    let aw = ((wave - 0.35) / 0.65) * (1.0 - (sky_u - 0.48).abs() * 1.8).clamp(0.0, 1.0)
+                    col = rgb_lerp(col, lp.glint, aw * 0.45)
+                }
+            }
+
+            // Crisp stars in upper sky (dimmed in light Ivory sky)
+            if sky_u > 0.36 && !(palette is .Ivory) {
+                let sh = splitmix64(lab.seed ^ (sx.wrapping_mul(0x9E37_79B9u64) ^ py.wrapping_mul(0x517C_C1B7u64)))
+                if (sh % 137u64) == 0u64 {
+                    let tw = 0.55 + 0.45 * std.f64.sin(t * 2.2 + (sh % 31u64).to_f64())
+                    col = rgb_lerp(col, lp.snow, tw * sky_u * 0.72)
+                }
+            }
+
+            // Glowing Sun / Blood Moon disc + warm atmospheric halo
+            let ddx = (sxf - sun_px) * 1.0
+            let ddy = (pyf - sun_py) * 0.98
+            let sd = std.f64.sqrt(ddx * ddx + ddy * ddy)
+            if sd < sun_rad * 3.6 {
+                let halo = (1.0 - sd / (sun_rad * 3.6)).clamp(0.0, 1.0)
+                col = rgb_lerp(col, lp.sun_halo, halo * halo * (if is_blood { 0.62 } else { 0.50 }))
+                if sd < sun_rad {
+                    let core = (1.0 - (sd / sun_rad) * 0.55).clamp(0.0, 1.0)
+                    col = rgb_lerp(lp.sun_halo, lp.sun_core, core)
+                }
+            }
+            pixels[row_off + sx] = col
+        }
+    }
+
+    // 2. Front-to-back 3D perspective column raymarch with horizon occlusion buffer
+    let max_steps: u64 = if w >= 100u64 { 66u64 } else { 56u64 }
+    let eps = 0.22
+
+    for sx in 0..w {
+        let ndc_x = ((sx.to_f64() + 0.5) / wf - 0.5) * 2.0
+        let ray_ang = yaw + std.f64.atan2(ndc_x, focal)
+        let dir_x = std.f64.sin(ray_ang)
+        let dir_z = std.f64.cos(ray_ang)
+        // Correct fisheye distortion using cos(angle offset from center)
+        let cos_fix = std.f64.cos(ray_ang - yaw)
+
+        let y_top_occl: i64 = hp.to_i64()
+
+        for step in 0..max_steps {
+            if y_top_occl <= 0i64 { break }
+            let sf = step.to_f64()
+            let dist = 1.05 + sf * 0.22 + sf * sf * 0.0082
+            let wx = cam_x + dir_x * dist
+            let wz = cam_z + dir_z * dist
+
+            let h = terrain_height(wx, wz, lab.seed)
+            let z_proj = std.f64.max(0.5, dist * cos_fix)
+            let py_f = hor_y - ((h - cam_y) / z_proj) * v_scale
+            let py = std.num.clamp<i64>(py_f.to_i64(), 0i64, hp.to_i64())
+
+            if py < y_top_occl {
+                // Compute real 3D surface normal from central heightfield gradient
+                let hx = terrain_height(wx + eps, wz, lab.seed) - h
+                let hz = terrain_height(wx, wz + eps, lab.seed) - h
+                let nx = -hx
+                let ny = eps
+                let nz = -hz
+                let inv_len = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                let nnx = nx * inv_len
+                let nny = ny * inv_len
+                let nnz = nz * inv_len
+
+                let ndotl = (nnx * sun_lx + nny * sun_ly + nnz * sun_lz).clamp(0.0, 1.0)
+                let shade = 0.22 + 0.78 * ndotl
+                let slope = (1.0 - nny).clamp(0.0, 1.0)
+
+                // Multicolored elevation biomes + lit/shadowed cliff facets + snowy alpine ridges
+                let base_col: Rgb = if h < 0.78 {
+                    // Shimmering glacial canyon river / valley floor
+                    let shimmer = std.f64.sin(wx * 4.5 + wz * 3.1 - t * 3.2) * std.f64.cos(wz * 2.4 + t * 1.9)
+                    let wcol = rgb_lerp(lp.water, lp.valley, ((h - 0.35) / 0.43).clamp(0.0, 1.0))
+                    if shimmer > 0.62 && ndotl > 0.35 {
+                        rgb_lerp(wcol, lp.glint, 0.55)
+                    } else {
+                        rgb_scale(wcol, 0.55 + 0.45 * shade)
+                    }
+                } else if h < 1.85 {
+                    let u = ((h - 0.78) / 1.07).clamp(0.0, 1.0)
+                    let rock = rgb_lerp(lp.cliff_shd, lp.cliff_lit, shade)
+                    let veg = rgb_scale(lp.valley, 0.50 + 0.65 * shade)
+                    rgb_lerp(veg, rock, (u * 0.78 + slope * 0.55).clamp(0.0, 1.0))
+                } else if h < 2.95 {
+                    let u = ((h - 1.85) / 1.10).clamp(0.0, 1.0)
+                    let rock = rgb_lerp(lp.cliff_shd, lp.cliff_lit, shade)
+                    let snow_amt = ((u - slope * 0.32) * 1.35).clamp(0.0, 1.0)
+                    let snow_lit = rgb_lerp(rgb_scale(lp.snow, 0.56), lp.snow, shade)
+                    rgb_lerp(rock, snow_lit, snow_amt)
+                } else {
+                    // High alpine snowfields & sunlit peak ridges
+                    let snow_lit = rgb_lerp(rgb_scale(lp.snow, 0.62), lp.snow, shade)
+                    if ndotl > 0.72 {
+                        rgb_lerp(snow_lit, lp.glint, (ndotl - 0.72) * 1.4)
+                    } else {
+                        snow_lit
+                    }
+                }
+
+                // Exponential atmospheric depth haze blending distant ranges into the glowing horizon
+                let fog = ((dist - 7.5) / 42.0).clamp(0.0, 0.88)
+                let fog_col = rgb_lerp(lp.sky_mid, lp.sky_hor, (0.35 + fog * 0.65).clamp(0.0, 1.0))
+                let facet_col = rgb_lerp(base_col, fog_col, fog * fog * 0.92)
+
+                // Sun-kissed ridge silhouette rim glint along top edge of each mountain crest
+                let rim_col = if h > 1.75 && ndotl > 0.42 {
+                    rgb_lerp(facet_col, lp.glint, (1.0 - fog * 0.65) * 0.42)
+                } else {
+                    rgb_lerp(facet_col, lp.snow, (1.0 - fog * 0.55) * 0.16)
+                }
+
+                for yy in py..y_top_occl {
+                    let c = if yy == py { rim_col } else { facet_col }
+                    pixels[yy.to_u64() * w + sx] = c
+                }
+                y_top_occl = py
+            }
+        }
+    }
+
+    emit_halfblock_pixels(pixels, w, rows, depth, th, sec, palette is .BloodRed, mut v)
+}
+
+// ============================================================================
+// Scene 2: Rotating Wireframe Hyper-Cube (Nested 3D Cubes + Highlighted Vertices)
+// ============================================================================
+
+priv fn render_cube(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let c = BrailleCanvas.new(w, rows)
+    let t = lab.elapsed_ms.to_f64() * 0.001
+    let yaw = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0) + t * 0.72
+    let pitch = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0) + std.f64.sin(t * 0.55) * 0.24
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+
+    let sy = std.f64.sin(yaw)
+    let cy = std.f64.cos(yaw)
+    let sp = std.f64.sin(pitch)
+    let cp = std.f64.cos(pitch)
+
+    let cx = c.pw.to_f64() * 0.5
+    let cy_p = c.ph.to_f64() * 0.5
+    let min_dim = std.f64.min(c.pw.to_f64(), c.ph.to_f64())
+    let scale = min_dim * 1.18 * zoom
+    let cam_dist = 4.6
+
+    // Outer cube vertices (`±1.18`) and counter-rotating inner core cube (`±0.54`)
+    let signs: [f64; 2] = [-1.0, 1.0]
+    let outer_pts = Vec.with_capacity<(f64, f64, f64)>(8u64)
+    let inner_pts = Vec.with_capacity<(f64, f64, f64)>(8u64)
+    let sy_i = std.f64.sin(-yaw * 1.45)
+    let cy_i = std.f64.cos(-yaw * 1.45)
+    let sp_i = std.f64.sin(pitch * 1.15)
+    let cp_i = std.f64.cos(pitch * 1.15)
+
+    for i in 0..8u64 {
+        let sx_v = signs[i & 1u64]
+        let sy_v = signs[(i >> 1u64) & 1u64]
+        let sz_v = signs[(i >> 2u64) & 1u64]
+
+        let ro = rotate_yx(Vec3 { x: sx_v * 1.18, y: sy_v * 1.18, z: sz_v * 1.18 }, sy, cy, sp, cp)
+        outer_pts.push(project_braille(ro, cam_dist, scale, cx, cy_p))
+
+        let ri = rotate_yx(Vec3 { x: sx_v * 0.54, y: sy_v * 0.54, z: sz_v * 0.54 }, sy_i, cy_i, sp_i, cp_i)
+        inner_pts.push(project_braille(ri, cam_dist, scale, cx, cy_p))
+    }
+
+    let edges: [(u64, u64); 12] = [
+        (0u64, 1u64), (2u64, 3u64), (4u64, 5u64), (6u64, 7u64),
+        (0u64, 2u64), (1u64, 3u64), (4u64, 6u64), (5u64, 7u64),
+        (0u64, 4u64), (1u64, 5u64), (2u64, 6u64), (3u64, 7u64),
+    ]
+
+    // Draw inner core edges, tesseract corner struts, then crisp outer cube edges & bright vertices
+    for e in 0..12u64 {
+        let (a, b) = edges[e]
+        let (ax, ay, az) = inner_pts[a]
+        let (bx, by, bz) = inner_pts[b]
+        c.line3d(ax, ay, az, bx, by, bz, 1.5, -1.5, 1u8)
+    }
+    for i in 0..8u64 {
+        let (ox, oy, oz) = outer_pts[i]
+        let (ix, iy, iz) = inner_pts[i]
+        c.line3d(ox, oy, oz, ix, iy, iz, 2.2, -2.2, 0u8)
+    }
+    for e in 0..12u64 {
+        let (a, b) = edges[e]
+        let (ax, ay, az) = outer_pts[a]
+        let (bx, by, bz) = outer_pts[b]
+        c.line3d(ax, ay, az, bx, by, bz, 1.8, -1.8, 1u8)
+    }
+    for i in 0..8u64 {
+        let (ox, oy, oz) = outer_pts[i]
+        if oz > -0.2 {
+            c.vertex_dot(ox, oy, oz, 4u8)
+        }
+    }
+
+    c.emit(lp, th, sec, depth, palette is .BloodRed, lab.seed ^ 0xC0BEu64, mut v)
+}
+
+// ============================================================================
+// Scene 3: Rotating Geodesic / Lat-Lon Wireframe Sphere
+// ============================================================================
+
+priv fn render_sphere(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let c = BrailleCanvas.new(w, rows)
+    let t = lab.elapsed_ms.to_f64() * 0.001
+    let yaw = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0) + t * 0.58
+    let pitch = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0)
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+
+    let sy = std.f64.sin(yaw)
+    let cy = std.f64.cos(yaw)
+    let sp = std.f64.sin(pitch)
+    let cp = std.f64.cos(pitch)
+
+    let cx = c.pw.to_f64() * 0.5
+    let cy_p = c.ph.to_f64() * 0.5
+    let min_dim = std.f64.min(c.pw.to_f64(), c.ph.to_f64())
+    let scale = min_dim * 1.18 * zoom
+    let cam_dist = 4.6
+    let rad = 1.52
+
+    // 9 latitude parallels (highlighting the Equator)
+    let n_segs = 36u64
+    for li in 1..10u64 {
+        let lat = -std.f64.HALF_PI + (li.to_f64() / 10.0) * std.f64.PI
+        let clat = std.f64.cos(lat)
+        let slat = std.f64.sin(lat)
+        let is_eq = li == 5u64
+        let prev: (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for si in 0..=n_segs {
+            let lon = (si.to_f64() / n_segs.to_f64()) * std.f64.TAU
+            let pt = Vec3 {
+                x: rad * clat * std.f64.cos(lon),
+                y: rad * slat,
+                z: rad * clat * std.f64.sin(lon),
+            }
+            let rpt = rotate_yx(pt, sy, cy, sp, cp)
+            let pr = project_braille(rpt, cam_dist, scale, cx, cy_p)
+            if si > 0u64 {
+                c.line3d(prev.0, prev.1, prev.2, pr.0, pr.1, pr.2, rad, -rad, if is_eq { 2u8 } else { 0u8 })
+            }
+            prev = pr
+        }
+    }
+
+    // 12 longitude meridians (highlighting Prime Meridian)
+    let m_segs = 28u64
+    for mi in 0..12u64 {
+        let lon = (mi.to_f64() / 12.0) * std.f64.TAU
+        let clon = std.f64.cos(lon)
+        let slon = std.f64.sin(lon)
+        let is_prime = mi == 0u64 || mi == 6u64
+        let prev: (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for si in 0..=m_segs {
+            let lat = -std.f64.HALF_PI + (si.to_f64() / m_segs.to_f64()) * std.f64.PI
+            let pt = Vec3 {
+                x: rad * std.f64.cos(lat) * clon,
+                y: rad * std.f64.sin(lat),
+                z: rad * std.f64.cos(lat) * slon,
+            }
+            let rpt = rotate_yx(pt, sy, cy, sp, cp)
+            let pr = project_braille(rpt, cam_dist, scale, cx, cy_p)
+            if si > 0u64 {
+                c.line3d(prev.0, prev.1, prev.2, pr.0, pr.1, pr.2, rad, -rad, if is_prime { 2u8 } else { 0u8 })
+            }
+            prev = pr
+        }
+    }
+
+    // Polar axis beacons
+    let np = project_braille(rotate_yx(Vec3 { x: 0.0, y: rad * 1.12, z: 0.0 }, sy, cy, sp, cp), cam_dist, scale, cx, cy_p)
+    let sp_pt = project_braille(rotate_yx(Vec3 { x: 0.0, y: -rad * 1.12, z: 0.0 }, sy, cy, sp, cp), cam_dist, scale, cx, cy_p)
+    c.vertex_dot(np.0, np.1, np.2, 4u8)
+    c.vertex_dot(sp_pt.0, sp_pt.1, sp_pt.2, 4u8)
+
+    c.emit(lp, th, sec, depth, palette is .BloodRed, lab.seed ^ 0x5FEEu64, mut v)
+}
+
+// ============================================================================
+// Scene 4: Rotating 3D Parametric Wireframe Torus
+// ============================================================================
+
+priv fn render_torus(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let c = BrailleCanvas.new(w, rows)
+    let t = lab.elapsed_ms.to_f64() * 0.001
+    let yaw = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0) + t * 0.65
+    let pitch = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0) + std.f64.sin(t * 0.48) * 0.28
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+
+    let sy = std.f64.sin(yaw)
+    let cy = std.f64.cos(yaw)
+    let sp = std.f64.sin(pitch)
+    let cp = std.f64.cos(pitch)
+
+    let cx = c.pw.to_f64() * 0.5
+    let cy_p = c.ph.to_f64() * 0.5
+    let min_dim = std.f64.min(c.pw.to_f64(), c.ph.to_f64())
+    let scale = min_dim * 1.15 * zoom
+    let cam_dist = 4.9
+
+    let big_r = 1.24
+    let small_r = 0.52
+    let u_cnt = 22u64
+    let v_cnt = 12u64
+
+    // Precompute projected 2D/depth torus grid `(u_cnt x v_cnt)`
+    let grid = Vec.with_capacity<(f64, f64, f64)>(u_cnt * v_cnt)
+    for ui in 0..u_cnt {
+        let u = (ui.to_f64() / u_cnt.to_f64()) * std.f64.TAU
+        let cu = std.f64.cos(u)
+        let su = std.f64.sin(u)
+        for vi in 0..v_cnt {
+            let vv = (vi.to_f64() / v_cnt.to_f64()) * std.f64.TAU
+            let cv = std.f64.cos(vv)
+            let sv = std.f64.sin(vv)
+            let rr = big_r + small_r * cv
+            let pt = Vec3 { x: rr * cu, y: small_r * sv, z: rr * su }
+            let rpt = rotate_yx(pt, sy, cy, sp, cp)
+            grid.push(project_braille(rpt, cam_dist, scale, cx, cy_p))
+        }
+    }
+
+    let z_lim = big_r + small_r
+    // Draw minor rings and major loops
+    for ui in 0..u_cnt {
+        let un = (ui + 1u64) % u_cnt
+        for vi in 0..v_cnt {
+            let vn = (vi + 1u64) % v_cnt
+            let p0 = grid[ui * v_cnt + vi]
+            let p_minor = grid[ui * v_cnt + vn]
+            let p_major = grid[un * v_cnt + vi]
+            let ridge_boost: u8 = if vi == 0u64 || vi == 3u64 { 2u8 } else { 0u8 }
+            c.line3d(p0.0, p0.1, p0.2, p_minor.0, p_minor.1, p_minor.2, z_lim, -z_lim, 0u8)
+            c.line3d(p0.0, p0.1, p0.2, p_major.0, p_major.1, p_major.2, z_lim, -z_lim, ridge_boost)
+        }
+    }
+
+    c.emit(lp, th, sec, depth, palette is .BloodRed, lab.seed ^ 0x7055u64, mut v)
+}
+
+// ============================================================================
+// Scene 5: Animated 3D Mathematical Wave Surface (Interference Ripple Mesh)
+// ============================================================================
+
+priv fn render_wave_surface(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let c = BrailleCanvas.new(w, rows)
+    let t = lab.elapsed_ms.to_f64() * 0.001
+    let yaw = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0) + t * 0.24
+    let pitch = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0)
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+
+    let sy = std.f64.sin(yaw)
+    let cy = std.f64.cos(yaw)
+    let sp = std.f64.sin(pitch)
+    let cp = std.f64.cos(pitch)
+
+    let cx = c.pw.to_f64() * 0.5
+    let cy_p = c.ph.to_f64() * 0.53
+    let min_dim = std.f64.min(c.pw.to_f64(), c.ph.to_f64())
+    let scale = min_dim * 1.16 * zoom
+    let cam_dist = 5.4
+
+    let n: u64 = if w >= 104u64 { 26u64 } else { 20u64 }
+    let extent = 2.05
+    let pts = Vec.with_capacity<(f64, f64, f64, f64)>(n * n)
+
+    for iz in 0..n {
+        let wz = -extent + (iz.to_f64() / (n - 1u64).to_f64()) * (extent * 2.0)
+        for ix in 0..n {
+            let wx = -extent + (ix.to_f64() / (n - 1u64).to_f64()) * (extent * 2.0)
+            let r = std.f64.sqrt(wx * wx + wz * wz)
+            let ripple = (std.f64.cos(r * 2.5 - t * 2.8) * 0.82) / (1.0 + 0.16 * r * r)
+            let harm = std.f64.sin(wx * 1.25 + t * 1.35) * std.f64.cos(wz * 1.25 - t * 1.05) * 0.30
+            let wy = ripple + harm
+            let rpt = rotate_yx(Vec3 { x: wx, y: wy, z: wz }, sy, cy, sp, cp)
+            let (sx_p, sy_p, sz_p) = project_braille(rpt, cam_dist, scale, cx, cy_p)
+            pts.push((sx_p, sy_p, sz_p, wy))
+        }
+    }
+
+    // Draw X-lines and Z-lines shaded by mathematical wave elevation + perspective depth
+    for iz in 0..n {
+        for ix in 0..n {
+            let p0 = pts[iz * n + ix]
+            let elev_tier = (((p0.3 + 0.85) / 1.70).clamp(0.0, 1.0) * 4.2).clamp(0.0, 4.0).to_u8()
+            if ix + 1u64 < n {
+                let p1 = pts[iz * n + ix + 1u64]
+                c.line3d(p0.0, p0.1, p0.2, p1.0, p1.1, p1.2, 2.8, -2.8, elev_tier)
+            }
+            if iz + 1u64 < n {
+                let p2 = pts[(iz + 1u64) * n + ix]
+                c.line3d(p0.0, p0.1, p0.2, p2.0, p2.1, p2.2, 2.8, -2.8, elev_tier)
+            }
+        }
+    }
+
+    c.emit(lp, th, sec, depth, palette is .BloodRed, lab.seed ^ 0x5AFEu64, mut v)
+}
+
+// ============================================================================
+// Scene 6: Spinning 3D Illuminated Globe with Continents & Day/Night Terminator
+// ============================================================================
+
+priv fn continent_lobe(lat: f64, lon: f64, clat: f64, clon: f64, rlat: f64, rlon: f64) -> f64 {
+    let dl = lat - clat
+    let dlon_raw = lon - clon
+    let dlon = if dlon_raw > 180.0 {
+        dlon_raw - 360.0
+    } else if dlon_raw < -180.0 {
+        dlon_raw + 360.0
+    } else {
+        dlon_raw
+    }
+    let u = dl / rlat
+    let v = dlon / rlon
+    1.0 - (u * u + v * v)
+}
+
+/// Recognizable stylized Earth landmass elevation (`> 0.0` = land, `<= 0.0` = ocean)
+/// using geographic continental lobes + fine coastal perturbation.
+priv fn earth_land(lat_deg: f64, lon_deg: f64) -> f64 {
+    let best = -1.0
+    // North America (Canada, US, Alaska, Mexico, Greenland)
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 50.0, -104.0, 22.0, 34.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 36.0, -96.0, 14.0, 25.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 63.0, -148.0, 8.0, 16.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 20.0, -100.0, 9.0, 10.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 72.0, -40.0, 11.0, 18.0))
+    // South America (Amazon, Brazil, Andes/Patagonia)
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -8.0, -60.0, 18.0, 19.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -30.0, -64.0, 18.0, 10.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -46.0, -69.0, 10.0, 6.0))
+    // Europe (Western, Scandinavia, Iberia, UK)
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 49.0, 14.0, 11.0, 22.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 62.0, 18.0, 9.0, 14.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 40.0, -4.0, 6.0, 8.0))
+    // Africa (Sahara, Central/Horn, Southern, Madagascar)
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 18.0, 14.0, 17.0, 25.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -6.0, 26.0, 19.0, 14.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -24.0, 24.0, 12.0, 10.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -19.0, 47.0, 6.0, 4.0))
+    // Eurasia / Asia (Siberia, Middle East, India, China, SE Asia, Japan)
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 56.0, 82.0, 18.0, 56.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 34.0, 98.0, 18.0, 32.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 25.0, 46.0, 10.0, 13.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 18.0, 78.0, 13.0, 10.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 12.0, 104.0, 10.0, 9.0))
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, 36.0, 139.0, 7.0, 5.0))
+    // Australia & Antarctica
+    best = std.f64.max(best, continent_lobe(lat_deg, lon_deg, -25.0, 134.0, 12.0, 19.0))
+    if lat_deg < -68.0 {
+        best = std.f64.max(best, (-68.0 - lat_deg) / 14.0)
+    }
+
+    // Fine organic coastline modulation
+    let lr = lat_deg * 0.14
+    let nr = lon_deg * 0.14
+    let coast = std.f64.sin(lr * 2.1 + nr * 1.7) * 0.11 + std.f64.cos(lr * 3.7 - nr * 2.9) * 0.07
+    best + coast
+}
+
+priv fn render_globe(
+    lab: LabState,
+    palette: Palette,
+    lp: LabPalette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    w: u64,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let hp = rows * 2u64
+    let pixels = Vec.filled<Rgb>(w * hp, lp.space_bg)
+    let wf = w.to_f64()
+    let hf = hp.to_f64()
+    let t = lab.elapsed_ms.to_f64() * 0.001
+
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let zoom = lab.zoom_pct.to_f64() * 0.01
+    // Terminal cell is ~1:2 -> half-block pixel is nearly square (`w` x `2*rows`)
+    let rad = std.f64.min(wf * 0.45, hf * 0.45) * zoom
+
+    let spin = lab.yaw_deg.to_f64() * (std.f64.PI / 180.0) + t * 0.42
+    let tilt = lab.pitch_deg.to_f64() * (std.f64.PI / 180.0)
+    let ct = std.f64.cos(tilt)
+    let st = std.f64.sin(tilt)
+
+    // Sun direction angled from upper-left-front for crisp crescent day/night terminator
+    let lx = -0.68
+    let ly = 0.28
+    let lz = 0.68
+
+    let is_light = palette is .Ivory
+    let r2_max = rad * rad
+    let halo_r = rad * 1.14
+
+    for py in 0..hp {
+        let dy = (cy - py.to_f64()) / rad
+        let row_off = py * w
+        for sx in 0..w {
+            let dx = (sx.to_f64() - cx) / rad
+            let r2 = dx * dx + dy * dy
+
+            if r2 <= 1.0 {
+                let nz = std.f64.sqrt(std.f64.max(0.0, 1.0 - r2))
+                // Real 3D Lambertian illumination & day/night terminator
+                let ndotl = dx * lx + dy * ly + nz * lz
+
+                // Inverse camera tilt around X to compute geographic `(lat, lon)`
+                let gy = dy * ct - nz * st
+                let gz = dy * st + nz * ct
+                let gx = dx
+
+                let lat_rad = std.f64.atan2(gy, std.f64.sqrt(gx * gx + gz * gz))
+                let lon_rad = std.f64.atan2(gx, gz) + spin
+                let lat_deg = lat_rad * (180.0 / std.f64.PI)
+                let lon_raw = (lon_rad * (180.0 / std.f64.PI)) % 360.0
+                let lon_deg = if lon_raw > 180.0 {
+                    lon_raw - 360.0
+                } else if lon_raw < -180.0 {
+                    lon_raw + 360.0
+                } else {
+                    lon_raw
+                }
+
+                let elev = earth_land(lat_deg, lon_deg)
+                let is_ice = lat_deg.abs() > 71.0 || (lat_deg.abs() > 64.0 && elev > 0.25)
+                let is_land = elev > 0.04
+
+                // Subtle drifting cloud veil
+                let cld = std.f64.sin(lat_rad * 5.2 + lon_rad * 3.1 - t * 0.22) * std.f64.cos(lat_rad * 7.4 - lon_rad * 4.3)
+                let cloud_amt = if cld > 0.62 { (cld - 0.62) * 1.4 } else { 0.0 }
+
+                // Subtle lat/lon graticule every 30 degrees over oceans
+                let g_lat = ((lat_deg + 90.0) % 30.0).abs()
+                let g_lon = ((lon_deg + 180.0) % 30.0).abs()
+                let on_grid = !is_land && (g_lat < 1.3 || g_lon < 1.5)
+
+                let base: Rgb = if is_ice {
+                    lp.ice
+                } else if is_land {
+                    let h_u = ((elev - 0.04) / 0.72).clamp(0.0, 1.0)
+                    rgb_lerp(lp.land_low, lp.land_hi, h_u)
+                } else {
+                    let oc = rgb_lerp(lp.ocean_deep, lp.ocean_lit, (0.35 + 0.65 * nz).clamp(0.0, 1.0))
+                    if on_grid { rgb_lerp(oc, lp.ice, 0.18) } else { oc }
+                }
+
+                let surface = if cloud_amt > 0.0 { rgb_lerp(base, lp.ice, cloud_amt * 0.55) } else { base }
+
+                // Apply Day / Twilight Terminator / Night City-Lights shading
+                let col: Rgb = if ndotl > 0.08 {
+                    let diff = (0.28 + 0.78 * ndotl).clamp(0.0, 1.08)
+                    let lit = rgb_scale(surface, diff)
+                    // Specular ocean glint on sunlit water
+                    if !is_land && !is_ice && ndotl > 0.78 {
+                        let spec = ((ndotl - 0.78) / 0.22).clamp(0.0, 1.0)
+                        rgb_lerp(lit, lp.ice, spec * spec * 0.55)
+                    } else {
+                        lit
+                    }
+                } else if ndotl > -0.14 {
+                    // Luminous warm atmospheric twilight band right across the terminator!
+                    let tw_u = (1.0 - ((ndotl + 0.03).abs() / 0.12)).clamp(0.0, 1.0)
+                    let dim_surf = rgb_scale(surface, (0.14 + (ndotl + 0.14) * 1.1).clamp(0.08, 0.45))
+                    rgb_lerp(dim_surf, lp.twilight, tw_u * 0.62)
+                } else {
+                    // Night side: deep silhouetted continents + sparkling warm city lights!
+                    let night = rgb_scale(surface, if is_land { 0.15 } else { 0.10 })
+                    if is_land && !is_ice && lat_deg > -42.0 && lat_deg < 60.0 {
+                        let ch = splitmix64(
+                            ((lat_deg * 2.2).to_i64().to_u64().wrapping_mul(0x9E37_79B9u64))
+                            ^ ((lon_deg * 2.2).to_i64().to_u64().wrapping_mul(0x517C_C1B7u64)),
+                        )
+                        if (ch % 11u64) == 0u64 {
+                            rgb_lerp(night, lp.city, 0.85)
+                        } else {
+                            night
+                        }
+                    } else {
+                        night
+                    }
+                }
+
+                // Thin sunlit atmospheric Fresnel limb glow along sphere edge
+                let rim = (1.0 - nz).clamp(0.0, 1.0)
+                let limb = rim * rim * rim * ((ndotl + 0.25) / 1.25).clamp(0.0, 1.0)
+                pixels[row_off + sx] = rgb_lerp(col, lp.sun_halo, limb * 0.58)
+            } else {
+                // Deep space backdrop with stars + soft atmospheric halo around sunlit limb
+                let px_dist = std.f64.sqrt(r2) * rad
+                let col = lp.space_bg
+                if px_dist < halo_r && r2_max > 1.0 {
+                    let h_u = (1.0 - (px_dist - rad) / (halo_r - rad)).clamp(0.0, 1.0)
+                    let sun_side = ((dx * lx + dy * ly) + 0.35).clamp(0.0, 1.0)
+                    col = rgb_lerp(col, lp.sun_halo, h_u * h_u * sun_side * 0.55)
+                } else if !is_light {
+                    let sh = splitmix64(lab.seed ^ (sx.wrapping_mul(0x9E37_79B9u64) ^ py.wrapping_mul(0xBF58_476Du64)))
+                    if (sh % 113u64) == 0u64 {
+                        let tw = 0.45 + 0.55 * std.f64.sin(t * 2.0 + (sh % 29u64).to_f64())
+                        col = rgb_lerp(col, lp.ice, tw * 0.72)
+                    }
+                }
+                pixels[row_off + sx] = col
+            }
+        }
+    }
+
+    emit_halfblock_pixels(pixels, w, rows, depth, th, sec, palette is .BloodRed, mut v)
+}
+
+// ============================================================================
+// Top-Level 3D Graphics Lab View (Header + Full-Screen 3D Viewport + Footer)
+// ============================================================================
+
+priv fn format_deg3(deg: i64) -> str {
+    let d = ((deg % 360i64) + 360i64) % 360i64
+    if d < 10i64 { "00${d}°" } else if d < 100i64 { "0${d}°" } else { "${d}°" }
+}
+
+priv fn format_signed_deg(deg: i64) -> str {
+    if deg >= 0i64 { "+${deg}°" } else { "${deg}°" }
+}
+
+priv fn format_zoom(pct: i64) -> str {
+    let whole = pct / 100i64
+    let tenths = (pct % 100i64) / 10i64
+    "${whole}.${tenths}x"
+}
+
+/// Renders the full-screen 3D Graphics Lab showcase into `v`.
+pub fn draw_graphics_lab(s: State, mut v: tui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let th = resolve_theme(s.palette, v.color_depth())
+    let sec = secondary_pen(s.palette, th)
+    let motif = s.palette.glyph()
+    let lab = s.lab
+
+    v.with_theme(th) { v =>
+        // Clean centered resize notice on undersized terminals
+        if vw < MIN_LAB_COLS || vh < MIN_LAB_ROWS {
+            v.col_keyed("root", width: .Fill, height: .Fill, justify: .Center, align: .Center, background: th.sunken, padding: .x(1)) { v =>
+                v.text("${motif} 3D GRAPHICS LAB", foreground: th.accent.foreground, bold: true)
+                v.text("Need ${MIN_LAB_COLS}x${MIN_LAB_ROWS}+ (80x24 best)", foreground: th.title.foreground, bold: true)
+                v.text("Current: ${vw}x${vh}", foreground: th.quiet.foreground)
+                v.text("Esc gallery · q quit", foreground: th.text.foreground)
+            }
+            return
+        }
+
+        let sc_num = lab.scene.index() + 1u64
+        let sc_name = lab.scene.name()
+        let yaw_s = format_deg3(lab.yaw_deg)
+        let pitch_s = format_signed_deg(lab.pitch_deg)
+        let zoom_s = format_zoom(lab.zoom_pct)
+        let hud_gap: u8 = if vw >= 100u16 { 2u8 } else { 1u8 }
+
+        let canvas_w = vw.to_u64()
+        let canvas_h = if vh > 2u16 { (vh - 2u16).to_u64() } else { 1u64 }
+        let lp = lab_palette(s.palette)
+
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.sunken) { v =>
+            // Row 0: Prominent 3D Graphics Lab title, scene indicator, and unobtrusive camera readouts
+            v.row_keyed("lab_hud", width: .Fill, height: .fixed(1u16), gap: hud_gap, background: th.raised, padding: .x(1)) { v =>
+                v.text("${motif} 3D GRAPHICS LAB", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                v.badge("${sc_num}/${LAB_SCENE_COUNT} ${sc_name}", pen_style(th.accent, th.selected, true))
+                if vw >= 96u16 {
+                    v.rich { v =>
+                        v.span("Yaw ", pen_style(th.quiet))
+                        v.span(yaw_s, pen_bold(sec))
+                        v.span("  Pitch ", pen_style(th.quiet))
+                        v.span(pitch_s, pen_bold(sec))
+                        v.span("  Zoom ", pen_style(th.quiet))
+                        v.span(zoom_s, pen_bold(th.warn))
+                    }
+                } else {
+                    v.rich { v =>
+                        v.span("Y:", pen_style(th.quiet))
+                        v.span(yaw_s, pen_bold(sec))
+                        v.span(" P:", pen_style(th.quiet))
+                        v.span(pitch_s, pen_bold(sec))
+                        v.span(" ", pen_style(th.quiet))
+                        v.span(zoom_s, pen_bold(th.warn))
+                    }
+                }
+                if vw >= 108u16 {
+                    v.badge(s.palette.short_name(), pen_style(sec, th.sunken, true))
+                }
+                v.spacer(.Fill, .fixed(1u16))
+                let run_lbl = if lab.paused { "PAUSED" } else { "LIVE" }
+                v.badge(run_lbl, pen_style(if lab.paused { th.warn } else { th.ok }, th.sunken, true))
+            }
+
+            // Rows 1..(vh-2): Full-bleed 3D viewport scaling directly with terminal size
+            v.col_keyed("lab_canvas", width: .Fill, height: .Fill, background: th.sunken) { v =>
+                match lab.scene {
+                    .Mountains => render_mountains(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                    .Cube => render_cube(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                    .Sphere => render_sphere(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                    .Torus => render_torus(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                    .Wave => render_wave_surface(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                    .Globe => render_globe(lab, s.palette, lp, th, sec, v.color_depth(), canvas_w, canvas_h, mut v),
+                }
+            }
+
+            // Bottom row: Compact, discoverable key strip (zero ellipses at 80x24 and 120x40+)
+            if vw >= 106u16 {
+                let hints: Vec<tui.kit.KeyHint> = [
+                    tui.kit.KeyHint { key: "1-6/[/]", label: "scene" },
+                    tui.kit.KeyHint { key: "←↑↓→", label: "yaw/pitch" },
+                    tui.kit.KeyHint { key: "+/-", label: "zoom" },
+                    tui.kit.KeyHint { key: "p", label: "play/pause" },
+                    tui.kit.KeyHint { key: "t", label: "theme" },
+                    tui.kit.KeyHint { key: "r", label: "reset" },
+                    tui.kit.KeyHint { key: "Esc", label: "gallery" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+                tui.kit.key_hints(mut v, "lab_hints", hints)
+            } else {
+                v.row_keyed("lab_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
+                    hint_pair(mut v, th, "1-6", "scene")
+                    hint_pair(mut v, th, "←↑↓→", "orbit")
+                    hint_pair(mut v, th, "+/-", "zoom")
+                    hint_pair(mut v, th, "p", "play/pause")
+                    hint_pair(mut v, th, "t", "theme")
+                    hint_pair(mut v, th, "r", "reset")
+                    hint_pair(mut v, th, "Esc", "back")
+                    hint_pair(mut v, th, "q", "quit")
+                }
+            }
+        }
+    }
+}

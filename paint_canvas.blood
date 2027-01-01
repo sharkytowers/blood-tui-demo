@@ -1,0 +1,748 @@
+/// Pure Terminal Paint Studio canvas model, real Unicode & 2x4 Braille sub-cell rasterizer,
+/// freehand stroke interpolation, geometric shapes (line, rectangle, ellipse), flood fill,
+/// gesture-based bounded Undo/Redo, meaningful printable ASCII exporter, and collision-safe
+/// exclusive file export (`std.sys.OpenHow.CreateNew`).
+namespace blood_tui_demo
+
+pub const MIN_PAINT_COLS: u16 = 80u16
+pub const MIN_PAINT_ROWS: u16 = 24u16
+pub const PAINT_MAX_UNDO: u64 = 48u64
+pub const PAINT_MAX_DIM: u64 = 240u64
+pub const PAINT_INK_COUNT: u8 = 8u8
+pub const PAINT_GLYPH_COUNT: u8 = 8u8
+
+/// Canvas drawing mode: full Unicode cells or 2x4 Braille sub-cell dots.
+@derive(Copy, std.Eq, std.Show)
+pub enum CanvasMode {
+    Unicode,
+    Braille,
+}
+
+pub fn CanvasMode.label(m: CanvasMode) -> str {
+    match m {
+        .Unicode => "UNICODE",
+        .Braille => "BRAILLE",
+    }
+}
+
+/// Interactive drawing tools available in Terminal Paint Studio.
+@derive(Copy, std.Eq, std.Show)
+pub enum PaintTool {
+    Brush,
+    Eraser,
+    Line,
+    Rect,
+    Ellipse,
+    Fill,
+}
+
+pub fn PaintTool.index(t: PaintTool) -> u64 {
+    match t {
+        .Brush => 0u64,
+        .Eraser => 1u64,
+        .Line => 2u64,
+        .Rect => 3u64,
+        .Ellipse => 4u64,
+        .Fill => 5u64,
+    }
+}
+
+pub fn PaintTool.label(t: PaintTool) -> str {
+    match t {
+        .Brush => "BRUSH",
+        .Eraser => "ERASER",
+        .Line => "LINE",
+        .Rect => "RECT",
+        .Ellipse => "ELLIPSE",
+        .Fill => "FILL",
+    }
+}
+
+pub fn PaintTool.is_shape(t: PaintTool) -> bool {
+    (t is .Line) || (t is .Rect) || (t is .Ellipse)
+}
+
+/// Cell content tag inside the paint canvas.
+@derive(Copy, std.Eq, std.Show)
+pub enum CellKind {
+    Empty,
+    Unicode,
+    Braille,
+}
+
+/// Single canvas cell storing either empty space, a colored Unicode glyph, or a real 2x4 Braille dot mask.
+@derive(Copy, std.Eq, std.Show)
+pub struct PaintCell {
+    pub kind: CellKind = .Empty,
+    pub glyph: u8 = 0u8,
+    pub dots: u8 = 0u8,
+    pub color: u8 = 0u8,
+}
+
+/// Single cell mutation recorded within a gesture diff.
+@derive(Copy, std.Eq)
+pub struct CellDelta {
+    pub x: u16,
+    pub y: u16,
+    pub before: PaintCell,
+    pub after: PaintCell,
+}
+
+/// One complete user gesture (freehand drag, shape, fill, clear, or keyboard stroke) for Undo/Redo.
+pub struct PaintGesture {
+    pub changes: Vec<CellDelta> = [],
+}
+
+/// Result of collision-safe ASCII file export.
+pub struct ExportOutcome {
+    pub ok: bool = false,
+    pub filename: str = "",
+    pub lines: u64 = 0u64,
+    pub error: str = "",
+}
+
+/// Complete persistent state for Terminal Paint Studio (preserved across `Esc` and resize).
+pub struct PaintState {
+    pub initialized: bool = false,
+    pub canvas_w: u64 = 60u64,
+    pub canvas_h: u64 = 20u64,
+    pub cells: Vec<PaintCell> = [],
+
+    // Active viewport screen mapping (updated each render for exact mouse hit-testing)
+    pub view_x0: u16 = 18u16,
+    pub view_y0: u16 = 2u16,
+    pub view_w: u64 = 60u64,
+    pub view_h: u64 = 20u64,
+
+    // Active tool, mode, brush, and ink selection
+    pub mode: CanvasMode = .Unicode,
+    pub tool: PaintTool = .Brush,
+    pub ink: u8 = 0u8,
+    pub glyph: u8 = 0u8,
+    pub brush_size: u8 = 1u8, // 1 = Fine, 2 = Broad
+    pub show_grid: bool = true,
+
+    // Keyboard & hover cursor (`cur_px`, `cur_py` live in 2x4 Braille sub-pixel coordinates!)
+    pub cur_px: i64 = 16i64,
+    pub cur_py: i64 = 16i64,
+    pub key_pen_down: bool = false,
+
+    // Active mouse/keyboard gesture & live shape preview
+    pub dragging: bool = false,
+    pub drag_erase: bool = false,
+    pub anchor_px: i64 = 0i64,
+    pub anchor_py: i64 = 0i64,
+    pub last_px: i64 = 0i64,
+    pub last_py: i64 = 0i64,
+    pub shape_preview: bool = false,
+    pub active_changes: Vec<CellDelta> = [],
+
+    // Bounded gesture-level undo & redo stacks
+    pub undo_stack: Vec<PaintGesture> = [],
+    pub redo_stack: Vec<PaintGesture> = [],
+
+    // User-facing feedback line (fits 80-col HUD budget without truncation)
+    pub status_msg: str = "Drag or Space to draw",
+}
+
+pub fn PaintState.new() -> PaintState {
+    let w = 60u64
+    let h = 20u64
+    PaintState {
+        initialized: true,
+        canvas_w: w,
+        canvas_h: h,
+        cells: Vec.filled<PaintCell>(w * h, PaintCell {}),
+        view_w: w,
+        view_h: h,
+        cur_px: 16i64,
+        cur_py: 16i64,
+    }
+}
+
+/// Returns the Unicode brush glyph for index `0..7`.
+pub fn paint_brush_glyph(idx: u8) -> str {
+    match idx % PAINT_GLYPH_COUNT {
+        0u8 => "█",
+        1u8 => "▓",
+        2u8 => "▒",
+        3u8 => "░",
+        4u8 => "●",
+        5u8 => "✦",
+        6u8 => "◆",
+        _ => "╬",
+    }
+}
+
+pub fn paint_brush_name(idx: u8) -> str {
+    match idx % PAINT_GLYPH_COUNT {
+        0u8 => "Solid",
+        1u8 => "Dense",
+        2u8 => "Med",
+        3u8 => "Light",
+        4u8 => "Dot",
+        5u8 => "Star",
+        6u8 => "Gem",
+        _ => "Cross",
+    }
+}
+
+/// Computes exact canvas viewport geometry `(x0, y0, inner_w, inner_h)` from terminal size.
+pub fn paint_viewport_rect(cols: u16, rows: u16) -> (u16, u16, u64, u64) {
+    let rail_w: u16 = if cols >= 104u16 { 20u16 } else { 16u16 }
+    // Left rail + 1 gap + 1 left canvas border; top row 0 HUD + 1 top canvas border
+    let x0 = rail_w + 2u16
+    let y0: u16 = 2u16
+    let cw = if cols > rail_w + 3u16 { (cols - rail_w - 3u16).to_u64() } else { 10u64 }
+    let ch = if rows > 4u16 { (rows - 4u16).to_u64() } else { 6u64 }
+    (x0, y0, cw, ch)
+}
+
+/// Grows the backing canvas non-destructively when the terminal expands, preserving 100% of existing art.
+/// Shrinking the terminal never discards off-screen cells.
+pub fn paint_sync_viewport(mut p: PaintState, cols: u16, rows: u16) {
+    if !p.initialized {
+        p = PaintState.new()
+    }
+    if cols < MIN_PAINT_COLS || rows < MIN_PAINT_ROWS { return }
+    let (x0, y0, vw_raw, vh_raw) = paint_viewport_rect(cols, rows)
+    let vw = std.num.min<u64>(vw_raw, PAINT_MAX_DIM)
+    let vh = std.num.min<u64>(vh_raw, PAINT_MAX_DIM)
+    p.view_x0 = x0
+    p.view_y0 = y0
+    p.view_w = vw
+    p.view_h = vh
+
+    let want_w = std.num.min<u64>(PAINT_MAX_DIM, std.num.max<u64>(p.canvas_w, vw))
+    let want_h = std.num.min<u64>(PAINT_MAX_DIM, std.num.max<u64>(p.canvas_h, vh))
+    if want_w > p.canvas_w || want_h > p.canvas_h {
+        let next = Vec.filled<PaintCell>(want_w * want_h, PaintCell {})
+        for y in 0..p.canvas_h {
+            let src_row = y * p.canvas_w
+            let dst_row = y * want_w
+            for x in 0..p.canvas_w {
+                next[dst_row + x] = p.cells[src_row + x]
+            }
+        }
+        p.cells = move next
+        p.canvas_w = want_w
+        p.canvas_h = want_h
+    }
+    // Keep cursor safely inside bounded drawable canvas (`view_w <= canvas_w <= PAINT_MAX_DIM`)
+    let eff_w = std.num.min<u64>(p.view_w, p.canvas_w)
+    let eff_h = std.num.min<u64>(p.view_h, p.canvas_h)
+    p.view_w = eff_w
+    p.view_h = eff_h
+    let max_px = (eff_w * 2u64).to_i64() - 1i64
+    let max_py = (eff_h * 4u64).to_i64() - 1i64
+    p.cur_px = std.num.clamp<i64>(p.cur_px, 0i64, std.num.max<i64>(0i64, max_px))
+    p.cur_py = std.num.clamp<i64>(p.cur_py, 0i64, std.num.max<i64>(0i64, max_py))
+}
+
+/// Braille 2x4 dot bitmask for sub-cell offset `(dx in 0..1, dy in 0..3)`.
+pub fn braille_dot_bit(dx: i64, dy: i64) -> u8 {
+    if dx == 0i64 {
+        match dy { 0 => 0x01u8, 1 => 0x02u8, 2 => 0x04u8, _ => 0x40u8 }
+    } else {
+        match dy { 0 => 0x08u8, 1 => 0x10u8, 2 => 0x20u8, _ => 0x80u8 }
+    }
+}
+
+// ============================================================================
+// Gesture Recording & Bounded Undo/Redo Engine
+// ============================================================================
+
+priv fn paint_set_cell_recorded(mut p: PaintState, x: i64, y: i64, next_cell: PaintCell) {
+    if x < 0i64 || y < 0i64 || x.to_u64() >= p.canvas_w || y.to_u64() >= p.canvas_h { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    let idx = uy * p.canvas_w + ux
+    let cur = p.cells[idx]
+    if cur == next_cell { return }
+
+    // Track original `before` cell once per `(x, y)` within the current gesture
+    let x16 = ux.to_u16()
+    let y16 = uy.to_u16()
+    let found = false
+    for i in 0..p.active_changes.len() {
+        if p.active_changes[i].x == x16 && p.active_changes[i].y == y16 {
+            p.active_changes[i].after = next_cell
+            found = true
+            break
+        }
+    }
+    if !found {
+        p.active_changes.push(CellDelta { x: x16, y: y16, before: cur, after: next_cell })
+    }
+    p.cells[idx] = next_cell
+}
+
+/// Finalizes the active gesture into a single undo entry and invalidates redo history.
+pub fn paint_commit_gesture(mut p: PaintState) {
+    if p.active_changes.len() == 0u64 { return }
+    // Drop no-op changes where `before == after` (e.g. painted then erased back in same drag)
+    let compact: Vec<CellDelta> = []
+    for i in 0..p.active_changes.len() {
+        let d = p.active_changes[i]
+        if d.before != d.after { compact.push(d) }
+    }
+    p.active_changes.clear()
+    if compact.len() == 0u64 { return }
+
+    if p.undo_stack.len() >= PAINT_MAX_UNDO {
+        // Evict oldest gesture to keep memory strictly bounded
+        let trimmed = Vec.with_capacity<PaintGesture>(PAINT_MAX_UNDO)
+        for i in 1..p.undo_stack.len() {
+            let g = PaintGesture { changes: Vec.with_capacity<CellDelta>(p.undo_stack[i].changes.len()) }
+            for k in 0..p.undo_stack[i].changes.len() {
+                g.changes.push(p.undo_stack[i].changes[k])
+            }
+            trimmed.push(move g)
+        }
+        p.undo_stack = move trimmed
+    }
+    p.undo_stack.push(PaintGesture { changes: move compact })
+    p.redo_stack.clear()
+}
+
+pub fn paint_undo(mut p: PaintState) -> bool {
+    paint_cancel_drag(mut p)
+    if p.undo_stack.len() == 0u64 {
+        p.status_msg = "Nothing to undo"
+        return false
+    }
+    let g: PaintGesture = try { p.undo_stack.pop()? } catch { std.NotFound { .. } => return false }
+    for i in 0..g.changes.len() {
+        let d = g.changes[i]
+        let ux = d.x.to_u64()
+        let uy = d.y.to_u64()
+        if ux < p.canvas_w && uy < p.canvas_h {
+            p.cells[uy * p.canvas_w + ux] = d.before
+        }
+    }
+    p.redo_stack.push(move g)
+    p.status_msg = "Undid gesture (${p.undo_stack.len()} left)"
+    true
+}
+
+pub fn paint_redo(mut p: PaintState) -> bool {
+    paint_cancel_drag(mut p)
+    if p.redo_stack.len() == 0u64 {
+        p.status_msg = "Nothing to redo"
+        return false
+    }
+    let g: PaintGesture = try { p.redo_stack.pop()? } catch { std.NotFound { .. } => return false }
+    for i in 0..g.changes.len() {
+        let d = g.changes[i]
+        let ux = d.x.to_u64()
+        let uy = d.y.to_u64()
+        if ux < p.canvas_w && uy < p.canvas_h {
+            p.cells[uy * p.canvas_w + ux] = d.after
+        }
+    }
+    p.undo_stack.push(move g)
+    p.status_msg = "Redid gesture (${p.redo_stack.len()} redo)"
+    true
+}
+
+/// Cancels any live drag/preview/keyboard pen stroke safely, committing accumulated freehand
+/// or keyboard pen-down changes as one undoable gesture before clearing flags.
+pub fn paint_cancel_drag(mut p: PaintState) {
+    if (p.dragging || p.key_pen_down) && !p.shape_preview {
+        paint_commit_gesture(mut p)
+    } else {
+        p.active_changes.clear()
+    }
+    p.dragging = false
+    p.drag_erase = false
+    p.shape_preview = false
+    p.key_pen_down = false
+}
+
+// ============================================================================
+// Rasterizers: Unicode Cells + Real 2x4 Braille Sub-Cells + Shapes + Flood Fill
+// ============================================================================
+
+priv fn apply_dot_at(mut p: PaintState, px: i64, py: i64, erase: bool) {
+    let max_px = (p.canvas_w * 2u64).to_i64()
+    let max_py = (p.canvas_h * 4u64).to_i64()
+    if px < 0i64 || py < 0i64 || px >= max_px || py >= max_py { return }
+    let cx = px / 2i64
+    let cy = py / 4i64
+    let bit = braille_dot_bit(px % 2i64, py % 4i64)
+    let idx = cy.to_u64() * p.canvas_w + cx.to_u64()
+    let cur = p.cells[idx]
+    if erase {
+        if cur.kind is .Braille {
+            let next_dots = cur.dots & ~bit
+            let next_cell = if next_dots == 0u8 {
+                PaintCell {}
+            } else {
+                PaintCell { kind: .Braille, dots: next_dots, color: cur.color }
+            }
+            paint_set_cell_recorded(mut p, cx, cy, next_cell)
+        } else if cur.kind is .Unicode {
+            paint_set_cell_recorded(mut p, cx, cy, PaintCell {})
+        }
+    } else {
+        let base_dots = if cur.kind is .Braille { cur.dots } else { 0u8 }
+        let next_dots = base_dots | bit
+        paint_set_cell_recorded(mut p, cx, cy, PaintCell { kind: .Braille, dots: next_dots, color: p.ink })
+    }
+}
+
+priv fn apply_unicode_cell_at(mut p: PaintState, cx: i64, cy: i64, erase: bool) {
+    if erase {
+        paint_set_cell_recorded(mut p, cx, cy, PaintCell {})
+    } else {
+        paint_set_cell_recorded(mut p, cx, cy, PaintCell { kind: .Unicode, glyph: p.glyph, color: p.ink })
+    }
+}
+
+/// Applies the active brush or eraser nib at sub-pixel `(px, py)` (handles both Unicode and Braille modes).
+pub fn paint_stamp_point(mut p: PaintState, px: i64, py: i64, erase: bool) {
+    if p.mode is .Braille {
+        if p.brush_size >= 2u8 {
+            apply_dot_at(mut p, px, py, erase)
+            apply_dot_at(mut p, px + 1i64, py, erase)
+            apply_dot_at(mut p, px, py + 1i64, erase)
+            apply_dot_at(mut p, px + 1i64, py + 1i64, erase)
+        } else {
+            apply_dot_at(mut p, px, py, erase)
+        }
+    } else {
+        let cx = px / 2i64
+        let cy = py / 4i64
+        if p.brush_size >= 2u8 {
+            apply_unicode_cell_at(mut p, cx, cy, erase)
+            apply_unicode_cell_at(mut p, cx + 1i64, cy, erase)
+            apply_unicode_cell_at(mut p, cx, cy + 1i64, erase)
+            apply_unicode_cell_at(mut p, cx + 1i64, cy + 1i64, erase)
+        } else {
+            apply_unicode_cell_at(mut p, cx, cy, erase)
+        }
+    }
+}
+
+/// Smoothly interpolates a stroke between `(x0, y0)` and `(x1, y1)` so fast mouse drags never leave gaps.
+pub fn paint_stroke_segment(mut p: PaintState, x0: i64, y0: i64, x1: i64, y1: i64, erase: bool) {
+    if p.mode is .Braille {
+        let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+        let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+        let steps = std.num.max<i64>(1i64, std.num.max<i64>(dx, dy))
+        for i in 0..=steps {
+            let px = x0 + ((x1 - x0) * i) / steps
+            let py = y0 + ((y1 - y0) * i) / steps
+            paint_stamp_point(mut p, px, py, erase)
+        }
+    } else {
+        let cx0 = x0 / 2i64
+        let cy0 = y0 / 4i64
+        let cx1 = x1 / 2i64
+        let cy1 = y1 / 4i64
+        let dx = if cx1 >= cx0 { cx1 - cx0 } else { cx0 - cx1 }
+        let dy = if cy1 >= cy0 { cy1 - cy0 } else { cy0 - cy1 }
+        let steps = std.num.max<i64>(1i64, std.num.max<i64>(dx, dy))
+        for i in 0..=steps {
+            let cx = cx0 + ((cx1 - cx0) * i) / steps
+            let cy = cy0 + ((cy1 - cy0) * i) / steps
+            paint_stamp_point(mut p, cx * 2i64, cy * 4i64, erase)
+        }
+    }
+}
+
+/// Generates all rasterized coordinates (sub-pixel in Braille mode, cell coords in Unicode mode)
+/// for a shape (`Line`, `Rect`, `Ellipse`) between `(x0, y0)` and `(x1, y1)`.
+/// Used identically for both live non-destructive preview and final commit!
+pub fn rasterize_shape_points(
+    tool: PaintTool,
+    mode: CanvasMode,
+    x0_px: i64,
+    y0_px: i64,
+    x1_px: i64,
+    y1_px: i64,
+) -> Vec<(i64, i64)> {
+    let pts: Vec<(i64, i64)> = []
+    let ax = if mode is .Braille { x0_px } else { x0_px / 2i64 }
+    let ay = if mode is .Braille { y0_px } else { y0_px / 4i64 }
+    let bx = if mode is .Braille { x1_px } else { x1_px / 2i64 }
+    let by = if mode is .Braille { y1_px } else { y1_px / 4i64 }
+
+    if tool is .Line {
+        let dx = if bx >= ax { bx - ax } else { ax - bx }
+        let dy = if by >= ay { by - ay } else { ay - by }
+        let steps = std.num.max<i64>(1i64, std.num.max<i64>(dx, dy))
+        for i in 0..=steps {
+            let x = ax + ((bx - ax) * i) / steps
+            let y = ay + ((by - ay) * i) / steps
+            pts.push((x, y))
+        }
+    } else if tool is .Rect {
+        let x_lo = std.num.min<i64>(ax, bx)
+        let x_hi = std.num.max<i64>(ax, bx)
+        let y_lo = std.num.min<i64>(ay, by)
+        let y_hi = std.num.max<i64>(ay, by)
+        for x in x_lo..=x_hi {
+            pts.push((x, y_lo))
+            if y_hi != y_lo { pts.push((x, y_hi)) }
+        }
+        if y_hi > y_lo + 1i64 {
+            for y in (y_lo + 1i64)..y_hi {
+                pts.push((x_lo, y))
+                if x_hi != x_lo { pts.push((x_hi, y)) }
+            }
+        }
+    } else if tool is .Ellipse {
+        let x_lo = std.num.min<i64>(ax, bx)
+        let x_hi = std.num.max<i64>(ax, bx)
+        let y_lo = std.num.min<i64>(ay, by)
+        let y_hi = std.num.max<i64>(ay, by)
+        let cx_f = (x_lo + x_hi).to_f64() * 0.5
+        let cy_f = (y_lo + y_hi).to_f64() * 0.5
+        let rx = std.f64.max(0.5, (x_hi - x_lo).to_f64() * 0.5)
+        let ry = std.f64.max(0.5, (y_hi - y_lo).to_f64() * 0.5)
+        let perim = (2.0 * std.f64.PI * std.f64.sqrt((rx * rx + ry * ry) * 0.5)).to_i64()
+        let steps = std.num.clamp<i64>(perim * 2i64, 24i64, 720i64)
+        for i in 0..steps {
+            let ang = (i.to_f64() / steps.to_f64()) * std.f64.TAU
+            let px = (cx_f + rx * std.f64.cos(ang) + 0.5).to_i64()
+            let py = (cy_f + ry * std.f64.sin(ang) + 0.5).to_i64()
+            pts.push((px, py))
+        }
+    }
+    pts
+}
+
+/// Commits the current shape (`Line`, `Rect`, or `Ellipse`) onto the canvas as one undoable gesture.
+pub fn paint_commit_shape(mut p: PaintState, x0_px: i64, y0_px: i64, x1_px: i64, y1_px: i64) {
+    let pts = rasterize_shape_points(p.tool, p.mode, x0_px, y0_px, x1_px, y1_px)
+    for i in 0..pts.len() {
+        let (x, y) = pts[i]
+        if p.mode is .Braille {
+            apply_dot_at(mut p, x, y, false)
+        } else {
+            apply_unicode_cell_at(mut p, x, y, false)
+        }
+    }
+    paint_commit_gesture(mut p)
+}
+
+/// O(1) cell update for whole-canvas operations (flood fill, clear) that visit each `(x, y)` at most once.
+priv fn paint_set_cell_unique(mut p: PaintState, ux: u64, uy: u64, next_cell: PaintCell) {
+    if ux >= p.canvas_w || uy >= p.canvas_h { return }
+    let idx = uy * p.canvas_w + ux
+    let cur = p.cells[idx]
+    if cur == next_cell { return }
+    p.active_changes.push(CellDelta { x: ux.to_u16(), y: uy.to_u16(), before: cur, after: next_cell })
+    p.cells[idx] = next_cell
+}
+
+/// Bounded 4-connected flood fill on canvas cells (O(W*H) linear time, single undoable gesture).
+pub fn paint_flood_fill(mut p: PaintState, start_cx: i64, start_cy: i64) {
+    let w = std.num.min<u64>(p.view_w, p.canvas_w)
+    let h = std.num.min<u64>(p.view_h, p.canvas_h)
+    if start_cx < 0i64 || start_cy < 0i64 || start_cx.to_u64() >= w || start_cy.to_u64() >= h { return }
+    paint_cancel_drag(mut p)
+    let sx = start_cx.to_u64()
+    let sy = start_cy.to_u64()
+    let target = p.cells[sy * p.canvas_w + sx]
+    let repl = if p.mode is .Braille {
+        PaintCell { kind: .Braille, dots: 0xFFu8, color: p.ink }
+    } else {
+        PaintCell { kind: .Unicode, glyph: p.glyph, color: p.ink }
+    }
+    if target == repl { return }
+
+    let visited = Vec.filled<u8>(w * h, 0u8)
+    let stack: Vec<(u64, u64)> = [(sx, sy)]
+    visited[sy * w + sx] = 1u8
+
+    while stack.len() > 0u64 {
+        let (cx, cy) = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if p.cells[cy * p.canvas_w + cx] != target { continue }
+        paint_set_cell_unique(mut p, cx, cy, repl)
+        if cx > 0u64 && visited[cy * w + (cx - 1u64)] == 0u8 {
+            visited[cy * w + (cx - 1u64)] = 1u8
+            stack.push((cx - 1u64, cy))
+        }
+        if cx + 1u64 < w && visited[cy * w + (cx + 1u64)] == 0u8 {
+            visited[cy * w + (cx + 1u64)] = 1u8
+            stack.push((cx + 1u64, cy))
+        }
+        if cy > 0u64 && visited[(cy - 1u64) * w + cx] == 0u8 {
+            visited[(cy - 1u64) * w + cx] = 1u8
+            stack.push((cx, cy - 1u64))
+        }
+        if cy + 1u64 < h && visited[(cy + 1u64) * w + cx] == 0u8 {
+            visited[(cy + 1u64) * w + cx] = 1u8
+            stack.push((cx, cy + 1u64))
+        }
+    }
+    paint_commit_gesture(mut p)
+    p.status_msg = "Filled region"
+}
+
+/// Clears the entire canvas in O(W*H) linear time as a single undoable gesture.
+pub fn paint_clear_canvas(mut p: PaintState) {
+    paint_cancel_drag(mut p)
+    for y in 0..p.canvas_h {
+        let row_off = y * p.canvas_w
+        for x in 0..p.canvas_w {
+            if !(p.cells[row_off + x].kind is .Empty) {
+                paint_set_cell_unique(mut p, x, y, PaintCell {})
+            }
+        }
+    }
+    paint_commit_gesture(mut p)
+    p.status_msg = "Cleared canvas (u to undo)"
+}
+
+// ============================================================================
+// Meaningful Printable ASCII Export (No ANSI / Chrome / Cursor) + Exclusive Save
+// ============================================================================
+
+/// Maps a real 8-bit Braille dot mask (`0x00..0xFF`) to a meaningful printable ASCII glyph
+/// reflecting both dot count (density) and spatial orientation.
+pub fn braille_mask_to_ascii(mask: u8) -> str {
+    if mask == 0u8 { return " " }
+    let cnt: u8 = 0u8
+    let m = mask
+    for _ in 0..8 {
+        if (m & 1u8) != 0u8 { cnt += 1u8 }
+        m = m >> 1u8
+    }
+    let left_any = (mask & 0x47u8) != 0u8
+    let right_any = (mask & 0xB8u8) != 0u8
+    let top_any = (mask & 0x09u8) != 0u8
+    let mid_any = (mask & 0x36u8) != 0u8
+    let bot_any = (mask & 0xC0u8) != 0u8
+
+    if cnt == 1u8 {
+        if top_any { "'" } else if bot_any { "," } else { "." }
+    } else if cnt == 2u8 {
+        if left_any && !right_any { "|" }
+        else if right_any && !left_any { "|" }
+        else if (mask == 0x09u8) || (mask == 0x12u8) || (mask == 0x24u8) || (mask == 0xC0u8) { "-" }
+        else if ((mask & 0x08u8) != 0u8 && (mask & 0x46u8) != 0u8) || ((mask & 0x10u8) != 0u8 && (mask & 0x44u8) != 0u8) { "/" }
+        else if ((mask & 0x01u8) != 0u8 && (mask & 0xB0u8) != 0u8) || ((mask & 0x02u8) != 0u8 && (mask & 0xA0u8) != 0u8) { "\\" }
+        else { ":" }
+    } else if cnt <= 4u8 {
+        if (left_any && !right_any) || (right_any && !left_any) { "|" }
+        else if !top_any && !bot_any && mid_any { "=" }
+        else if top_any && bot_any && !mid_any { ":" }
+        else { "+" }
+    } else if cnt <= 6u8 {
+        "%"
+    } else if cnt == 7u8 {
+        "@"
+    } else {
+        "#"
+    }
+}
+
+/// Maps a Unicode cell glyph index to a meaningful printable ASCII equivalent.
+pub fn unicode_glyph_to_ascii(glyph: u8) -> str {
+    match glyph % PAINT_GLYPH_COUNT {
+        0u8 => "#",
+        1u8 => "@",
+        2u8 => "%",
+        3u8 => ":",
+        4u8 => "O",
+        5u8 => "*",
+        6u8 => "+",
+        _ => "X",
+    }
+}
+
+/// Converts the paint canvas artwork to clean printable ASCII text with LF newlines,
+/// stripping trailing whitespace per line and trailing empty lines while preserving spatial layout.
+/// Never includes ANSI escape codes, UI chrome, grid dots, previews, or cursors.
+pub fn export_paint_ascii_text(p: PaintState) -> (str, u64) {
+    // Find last non-empty row across the entire backing canvas
+    let last_non_empty: i64 = -1i64
+    for y in 0..p.canvas_h {
+        let row_off = y * p.canvas_w
+        for x in 0..p.canvas_w {
+            if !(p.cells[row_off + x].kind is .Empty) {
+                last_non_empty = y.to_i64()
+                break
+            }
+        }
+    }
+    if last_non_empty < 0i64 {
+        return ("\n", 1u64)
+    }
+
+    let line_count = (last_non_empty + 1i64).to_u64()
+    let out = std.text.with_capacity(line_count * (p.canvas_w + 1u64))
+    for y in 0..line_count {
+        let row_off = y * p.canvas_w
+        let row_end: u64 = 0u64
+        for x in 0..p.canvas_w {
+            if !(p.cells[row_off + x].kind is .Empty) {
+                row_end = x + 1u64
+            }
+        }
+        for x in 0..row_end {
+            let cell = p.cells[row_off + x]
+            match cell.kind {
+                .Empty => out.push(" "),
+                .Unicode => out.push(unicode_glyph_to_ascii(cell.glyph)),
+                .Braille => out.push(braille_mask_to_ascii(cell.dots)),
+            }
+        }
+        out.push("\n")
+    }
+    (out, line_count)
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+/// Writes exported ASCII art to a fresh collision-safe file in `dir` (`""` = current working directory)
+/// using atomic exclusive creation (`OpenHow.CreateNew`), guaranteeing existing files are NEVER overwritten.
+pub fn export_paint_ascii_file(p: PaintState, dir: str) -> ExportOutcome needs { std.sys.Fs } {
+    let (ascii_text, line_count) = export_paint_ascii_text(p)
+    let raw_bytes = std.bytes.of_str(ascii_text).view_of()
+
+    for n in 1..=999u64 {
+        let fname = "blood-paint-${pad3(n)}.txt"
+        let full_path = if std.bytes.of_str(dir).len() == 0u64 {
+            fname.clone()
+        } else {
+            "${dir}/${fname}"
+        }
+        let outcome: Option<ExportOutcome> = try {
+            let fd = std.sys.Fs.open(full_path, std.sys.OpenHow.CreateNew)?
+            let write_err: str = try {
+                std.sys.Fs.write_all(fd, raw_bytes)?
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => std.sys.IoKind.message(kind),
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if std.bytes.of_str(write_err).len() > 0u64 {
+                .Some(ExportOutcome { ok: false, error: "Export write failed: ${write_err}" })
+            } else {
+                .Some(ExportOutcome { ok: true, filename: fname, lines: line_count })
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    .None
+                } else {
+                    .Some(ExportOutcome {
+                        ok: false,
+                        error: "Export failed: ${std.sys.IoKind.message(kind)}",
+                    })
+                }
+            },
+        }
+        if outcome is .Some(res) { return res }
+    }
+    ExportOutcome {
+        ok: false,
+        error: "Export failed: 001..999 full",
+    }
+}

@@ -492,6 +492,17 @@ pub fn EffectKind.label(e: EffectKind, blood_red: bool) -> str {
     }
 }
 
+/// Top-level application screen mode.
+@derive(Copy, std.Eq, std.Show)
+pub enum AppMode {
+    Gallery,
+    ShardRun,
+    SignalHunter,
+    GraphicsLab,
+    SystemMonitor,
+    PaintStudio,
+}
+
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
 @derive(Copy, std.Eq, std.Show)
 pub enum FocusTarget {
@@ -517,6 +528,11 @@ pub fn id_speed_btn() -> tui.Id { id_left().child("motion_card").child("motion_b
 pub fn id_reset_btn() -> tui.Id { id_left().child("motion_card").child("motion_btns").child("reset_btn") }
 pub fn id_dropdown_menu() -> tui.Id { id_root().child("palette_overlay").child("dd_menu") }
 pub fn id_effects_card() -> tui.Id { id_right().child("effects_card") }
+pub fn id_launch_game() -> tui.Id { id_root().child("ribbon").child("launch_game") }
+pub fn id_launch_signal() -> tui.Id { id_root().child("ribbon").child("launch_signal") }
+pub fn id_launch_lab() -> tui.Id { id_root().child("ribbon").child("launch_lab") }
+pub fn id_launch_monitor() -> tui.Id { id_root().child("ribbon").child("launch_monitor") }
+pub fn id_launch_paint() -> tui.Id { id_root().child("ribbon").child("launch_paint") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -542,6 +558,37 @@ pub enum Msg {
     TempoStep { forward: bool },
     ResetMeter,
     EffectNext,
+    GameEnter,
+    GameExit,
+    GameTogglePause,
+    GameRetry,
+    GameNextTheme,
+    SignalEnter,
+    SignalExit,
+    SignalTogglePause,
+    SignalReset,
+    SignalNextTheme,
+    LabEnter,
+    LabExit,
+    LabTogglePause,
+    LabReset,
+    LabNextTheme,
+    MonitorEnter,
+    MonitorExit,
+    MonitorTogglePause,
+    MonitorNextTheme,
+    PaintEnter,
+    PaintExit,
+    PaintToggleMode,
+    PaintSetTool { index: u64 },
+    PaintNextGlyph,
+    PaintToggleSize,
+    PaintSetInk { index: u8 },
+    PaintUndo,
+    PaintRedo,
+    PaintClear,
+    PaintExport,
+    PaintNextTheme,
 }
 
 /// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
@@ -550,6 +597,7 @@ pub const DEFAULT_FX_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
 /// Complete gallery state. Animation phase is stored as accumulated virtual milliseconds up to
 /// `anchor_ns`, keeping `draw_gallery` pure and repeatable across settlement passes.
 pub struct State {
+    pub mode: AppMode = .Gallery,
     pub palette: Palette = .Crimson,
     pub frame_style: FrameStyle = .Rounded,
     pub tempo: Tempo = .Normal,
@@ -562,9 +610,19 @@ pub struct State {
     pub accum_ms: u64 = 0u64,
     pub meter_origin_ms: u64 = 0u64,
     pub toast_kind: tui.kit.ToastKind = .Info,
-    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette, e cycles FX, p play/pause",
+    pub toast_msg: str = "Ready · Tab moves focus, Enter opens Palette, e cycles FX, g Shard Run",
     pub last_event: str = "Initialized Blood TUI Studio",
     pub focus_target: FocusTarget = .PaletteDropdown,
+    pub last_cols: u16 = 80u16,
+    pub last_rows: u16 = 24u16,
+    pub game_run_seq: u64 = 0u64,
+    pub game: GameState = GameState.new(DEFAULT_FX_SEED),
+    pub signal_run_seq: u64 = 0u64,
+    pub signal: SignalState = SignalState.new(DEFAULT_FX_SEED),
+    pub lab: LabState = LabState.new(DEFAULT_FX_SEED),
+    pub monitor: MonitorState = MonitorState.new(),
+    pub paint: PaintState = PaintState.new(),
+    pub paint_export_pending: bool = false,
 }
 
 pub fn State.new(start_ns: u64) -> State {
@@ -764,6 +822,217 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.last_event = "FX -> ${lbl}"
             .Redraw
         },
+        .GameEnter => {
+            s.dropdown_open = false
+            s.game_run_seq += 1u64
+            let (pw, ph) = game_playfield_size(s.last_cols, s.last_rows)
+            s.game = GameState.start(now_ns, s.fx_seed ^ s.game_run_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9u64), pw, ph)
+            s.mode = .ShardRun
+            .Redraw
+        },
+        .GameExit => {
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Shard Run (last score ${s.game.score})"
+            s.last_event = "Shard Run -> ${s.game.score} pts"
+            .Redraw
+        },
+        .GameTogglePause => {
+            if !(s.mode is .ShardRun) || !(s.game.phase is .Playing) { return .None }
+            s.game.paused = !s.game.paused
+            s.game.last_ns = now_ns
+            s.game.hold_x_ms = 0u64
+            s.game.hold_y_ms = 0u64
+            s.game.roll_boost_ms = 0u64
+            s.game.roll_sense = 0i64
+            .Redraw
+        },
+        .GameRetry => {
+            if !(s.mode is .ShardRun) { return .None }
+            s.game_run_seq += 1u64
+            let (pw, ph) = game_playfield_size(s.last_cols, s.last_rows)
+            s.game = GameState.start(now_ns, s.fx_seed ^ s.game_run_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9u64), pw, ph)
+            .Redraw
+        },
+        .GameNextTheme => {
+            if !(s.mode is .ShardRun) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
+        .SignalEnter => {
+            s.dropdown_open = false
+            s.signal_run_seq += 1u64
+            s.signal = SignalState.start(now_ns, s.fx_seed, s.signal_run_seq)
+            s.mode = .SignalHunter
+            .Redraw
+        },
+        .SignalExit => {
+            s.mode = .Gallery
+            let disc = discovered_count(s.signal)
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Signal Hunter (${disc}/${SIG_COUNT} signals logged)"
+            s.last_event = "Signal Hunter -> ${disc}/${SIG_COUNT}"
+            .Redraw
+        },
+        .SignalTogglePause => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.signal.paused = !s.signal.paused
+            s.signal.last_ns = now_ns
+            .Redraw
+        },
+        .SignalReset => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.signal_run_seq += 1u64
+            s.signal = SignalState.start(now_ns, s.fx_seed, s.signal_run_seq)
+            .Redraw
+        },
+        .SignalNextTheme => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
+        .LabEnter => {
+            s.dropdown_open = false
+            s.lab = LabState.start(now_ns, s.fx_seed)
+            s.mode = .GraphicsLab
+            .Redraw
+        },
+        .LabExit => {
+            s.mode = .Gallery
+            let sc_name = s.lab.scene.name()
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from 3D Graphics Lab (${sc_name})"
+            s.last_event = "3D Lab -> ${sc_name}"
+            .Redraw
+        },
+        .LabTogglePause => {
+            if !(s.mode is .GraphicsLab) { return .None }
+            s.lab.paused = !s.lab.paused
+            s.lab.last_ns = now_ns
+            .Redraw
+        },
+        .LabReset => {
+            if !(s.mode is .GraphicsLab) { return .None }
+            lab_reset(mut s.lab, now_ns)
+            .Redraw
+        },
+        .LabNextTheme => {
+            if !(s.mode is .GraphicsLab) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
+        .MonitorEnter => {
+            s.dropdown_open = false
+            s.monitor = MonitorState.start()
+            s.mode = .SystemMonitor
+            .Redraw
+        },
+        .MonitorExit => {
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Live System Monitor (${s.monitor.procs.len()} procs)"
+            s.last_event = "Monitor -> ${s.monitor.procs.len()} procs"
+            .Redraw
+        },
+        .MonitorTogglePause => {
+            if !(s.mode is .SystemMonitor) { return .None }
+            s.monitor.paused = !s.monitor.paused
+            if !s.monitor.paused {
+                s.monitor.reset_baseline_next = true
+            }
+            .Redraw
+        },
+        .MonitorNextTheme => {
+            if !(s.mode is .SystemMonitor) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
+        .PaintEnter => {
+            s.dropdown_open = false
+            paint_sync_viewport(mut s.paint, s.last_cols, s.last_rows)
+            s.mode = .PaintStudio
+            .Redraw
+        },
+        .PaintExit => {
+            paint_cancel_drag(mut s.paint)
+            s.paint.key_pen_down = false
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Paint Studio (art preserved in memory)"
+            s.last_event = "Paint Studio -> art kept"
+            .Redraw
+        },
+        .PaintToggleMode => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint.mode = if s.paint.mode is .Unicode { .Braille } else { .Unicode }
+            s.paint.status_msg = "Mode: ${s.paint.mode.label()}"
+            .Redraw
+        },
+        .PaintSetTool { index } => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint.key_pen_down = false
+            s.paint.tool = match index % 6u64 {
+                0 => .Brush,
+                1 => .Eraser,
+                2 => .Line,
+                3 => .Rect,
+                4 => .Ellipse,
+                _ => .Fill,
+            }
+            s.paint.status_msg = "Tool: ${s.paint.tool.label()}"
+            .Redraw
+        },
+        .PaintNextGlyph => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.glyph = (s.paint.glyph + 1u8) % PAINT_GLYPH_COUNT
+            s.paint.status_msg = "Brush: ${paint_brush_glyph(s.paint.glyph)} ${paint_brush_name(s.paint.glyph)}"
+            .Redraw
+        },
+        .PaintToggleSize => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.brush_size = if s.paint.brush_size >= 2u8 { 1u8 } else { 2u8 }
+            s.paint.status_msg = if s.paint.brush_size >= 2u8 { "Brush size: 2x Broad" } else { "Brush size: 1x Fine" }
+            .Redraw
+        },
+        .PaintSetInk { index } => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.ink = index % PAINT_INK_COUNT
+            s.paint.status_msg = "Ink swatch #${s.paint.ink + 1u8}"
+            .Redraw
+        },
+        .PaintUndo => {
+            if !(s.mode is .PaintStudio) { return .None }
+            let _ = paint_undo(mut s.paint)
+            .Redraw
+        },
+        .PaintRedo => {
+            if !(s.mode is .PaintStudio) { return .None }
+            let _ = paint_redo(mut s.paint)
+            .Redraw
+        },
+        .PaintClear => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_clear_canvas(mut s.paint)
+            .Redraw
+        },
+        .PaintExport => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint_export_pending = true
+            .Redraw
+        },
+        .PaintNextTheme => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
     }
 }
 
@@ -774,6 +1043,208 @@ priv fn is_key(ev: terminal.Event, code: u32) -> bool {
 /// Handles raw keyboard events that were not activated directly by `tui.Runtime.route_event`.
 pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns: u64) -> tui.Action {
     if is_key(ev, 'q') || is_key(ev, 'Q') { return .Quit }
+
+    if s.mode is .ShardRun {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .GameExit, now_ns) }
+        if s.last_cols < MIN_TERM_COLS || s.last_rows < MIN_TERM_ROWS { return .None }
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .GameTogglePause, now_ns) }
+        if is_key(ev, 'r') || is_key(ev, 'R') { return apply_msg(mut s, .GameRetry, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .GameNextTheme, now_ns) }
+        if is_key(ev, ' ') {
+            return if trigger_nuke(mut s.game) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
+            return if steer_arena(mut s.game, 0i64, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
+            return if steer_arena(mut s.game, 0i64, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
+            return if steer_arena(mut s.game, -1i64, 0i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
+            return if steer_arena(mut s.game, 1i64, 0i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
+    if s.mode is .SignalHunter {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .SignalExit, now_ns) }
+        if s.last_cols < MIN_SIG_COLS || s.last_rows < MIN_SIG_ROWS { return .None }
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .SignalTogglePause, now_ns) }
+        if is_key(ev, 'r') || is_key(ev, 'R') { return apply_msg(mut s, .SignalReset, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .SignalNextTheme, now_ns) }
+        if is_key(ev, ' ') {
+            return if seek_next_peak(mut s.signal) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
+            return if tune_frequency(mut s.signal, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
+            return if tune_frequency(mut s.signal, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
+            return if adjust_bandwidth(mut s.signal, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
+            return if adjust_bandwidth(mut s.signal, -1i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
+    if s.mode is .GraphicsLab {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .LabExit, now_ns) }
+        if s.last_cols < MIN_LAB_COLS || s.last_rows < MIN_LAB_ROWS { return .None }
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .LabTogglePause, now_ns) }
+        if is_key(ev, 'r') || is_key(ev, 'R') { return apply_msg(mut s, .LabReset, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .LabNextTheme, now_ns) }
+        if is_key(ev, '1') { lab_select_scene(mut s.lab, .Mountains); return .Redraw }
+        if is_key(ev, '2') { lab_select_scene(mut s.lab, .Cube); return .Redraw }
+        if is_key(ev, '3') { lab_select_scene(mut s.lab, .Sphere); return .Redraw }
+        if is_key(ev, '4') { lab_select_scene(mut s.lab, .Torus); return .Redraw }
+        if is_key(ev, '5') { lab_select_scene(mut s.lab, .Wave); return .Redraw }
+        if is_key(ev, '6') { lab_select_scene(mut s.lab, .Globe); return .Redraw }
+        if is_key(ev, ']') || is_key(ev, 'n') || is_key(ev, terminal.KEY_TAB) {
+            lab_step_scene(mut s.lab, 1i64)
+            return .Redraw
+        }
+        if is_key(ev, '[') || is_key(ev, 'N') {
+            lab_step_scene(mut s.lab, -1i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
+            lab_orbit(mut s.lab, -10i64, 0i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
+            lab_orbit(mut s.lab, 10i64, 0i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
+            lab_orbit(mut s.lab, 0i64, 6i64)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
+            lab_orbit(mut s.lab, 0i64, -6i64)
+            return .Redraw
+        }
+        if is_key(ev, '+') || is_key(ev, '=') {
+            return if lab_zoom(mut s.lab, 12i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, '-') || is_key(ev, '_') {
+            return if lab_zoom(mut s.lab, -12i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
+    if s.mode is .SystemMonitor {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .MonitorExit, now_ns) }
+        if s.last_cols < MIN_MON_COLS || s.last_rows < MIN_MON_ROWS { return .None }
+        s.monitor.last_visible_rows = monitor_visible_rows(s.last_cols, s.last_rows)
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .MonitorTogglePause, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .MonitorNextTheme, now_ns) }
+        if is_key(ev, 's') || is_key(ev, 'S') { monitor_cycle_sort(mut s.monitor); return .Redraw }
+        if is_key(ev, 'o') || is_key(ev, 'O') { monitor_toggle_order(mut s.monitor); return .Redraw }
+        if is_key(ev, 'c') || is_key(ev, 'C') { monitor_next_core_page(mut s.monitor); return .Redraw }
+        if is_key(ev, '1') { monitor_set_sort(mut s.monitor, .Cpu); return .Redraw }
+        if is_key(ev, '2') { monitor_set_sort(mut s.monitor, .Ram); return .Redraw }
+        if is_key(ev, '3') { monitor_set_sort(mut s.monitor, .Pid); return .Redraw }
+        if is_key(ev, '4') { monitor_set_sort(mut s.monitor, .Name); return .Redraw }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') {
+            return if monitor_scroll(mut s.monitor, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'k') {
+            return if monitor_scroll(mut s.monitor, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_PAGE_DOWN) {
+            let step = s.monitor.last_visible_rows.to_i64()
+            return if monitor_scroll(mut s.monitor, step) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_PAGE_UP) {
+            let step = -(s.monitor.last_visible_rows.to_i64())
+            return if monitor_scroll(mut s.monitor, step) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_HOME) {
+            return if monitor_jump(mut s.monitor, false) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_END) {
+            return if monitor_jump(mut s.monitor, true) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
+    if s.mode is .PaintStudio {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .PaintExit, now_ns) }
+        if s.last_cols < MIN_PAINT_COLS || s.last_rows < MIN_PAINT_ROWS { return .None }
+        paint_sync_viewport(mut s.paint, s.last_cols, s.last_rows)
+
+        // Mouse click/drag/release/move/leave directly on the canvas
+        match ev {
+            terminal.Event.Mouse { kind, button, col, row, sub_x, sub_y, .. } => {
+                return if paint_handle_mouse(mut s.paint, kind, button, col, row, sub_x, sub_y) { .Redraw } else { .None }
+            },
+            terminal.Event.Focus { gained: false } => {
+                if s.paint.dragging || s.paint.key_pen_down {
+                    paint_cancel_drag(mut s.paint)
+                    return .Redraw
+                }
+                return .None
+            },
+            _ => (),
+        }
+
+        // Ctrl+Z Undo / Ctrl+Y Redo
+        if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) || is_key(ev, 'u') || is_key(ev, 'U') {
+            return apply_msg(mut s, .PaintUndo, now_ns)
+        }
+        if tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) || is_key(ev, 'y') || is_key(ev, 'Y') {
+            return apply_msg(mut s, .PaintRedo, now_ns)
+        }
+        if is_key(ev, 'b') || is_key(ev, 'B') { return apply_msg(mut s, .PaintToggleMode, now_ns) }
+        if is_key(ev, '1') || is_key(ev, 'd') { return apply_msg(mut s, .PaintSetTool { index: 0u64 }, now_ns) }
+        if is_key(ev, '2') || is_key(ev, 'e') { return apply_msg(mut s, .PaintSetTool { index: 1u64 }, now_ns) }
+        if is_key(ev, '3') || is_key(ev, 'l') { return apply_msg(mut s, .PaintSetTool { index: 2u64 }, now_ns) }
+        if is_key(ev, '4') || is_key(ev, 'r') { return apply_msg(mut s, .PaintSetTool { index: 3u64 }, now_ns) }
+        if is_key(ev, '5') || is_key(ev, 'o') { return apply_msg(mut s, .PaintSetTool { index: 4u64 }, now_ns) }
+        if is_key(ev, '6') || is_key(ev, 'f') { return apply_msg(mut s, .PaintSetTool { index: 5u64 }, now_ns) }
+        if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .PaintNextGlyph, now_ns) }
+        if is_key(ev, '[') || is_key(ev, ']') { return apply_msg(mut s, .PaintToggleSize, now_ns) }
+        if is_key(ev, 'c') { return apply_msg(mut s, .PaintSetInk { index: (s.paint.ink + 1u8) % PAINT_INK_COUNT }, now_ns) }
+        if is_key(ev, 'C') { return apply_msg(mut s, .PaintSetInk { index: (s.paint.ink + PAINT_INK_COUNT - 1u8) % PAINT_INK_COUNT }, now_ns) }
+        if is_key(ev, 'x') || is_key(ev, 'X') { return apply_msg(mut s, .PaintExport, now_ns) }
+        if is_key(ev, 'k') || is_key(ev, 'K') { return apply_msg(mut s, .PaintClear, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .PaintNextTheme, now_ns) }
+        if is_key(ev, terminal.KEY_BACKSPACE) {
+            if s.paint.shape_preview {
+                s.paint.shape_preview = false
+                s.paint.dragging = false
+                s.paint.status_msg = "Cancelled shape preview"
+                return .Redraw
+            }
+            return .None
+        }
+        if is_key(ev, ' ') {
+            paint_keyboard_space(mut s.paint)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_ENTER) {
+            paint_toggle_key_pen(mut s.paint)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'h') {
+            return if paint_move_cursor(mut s.paint, -1i64, 0i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_RIGHT) {
+            return if paint_move_cursor(mut s.paint, 1i64, 0i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') {
+            return if paint_move_cursor(mut s.paint, 0i64, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') || is_key(ev, 's') {
+            return if paint_move_cursor(mut s.paint, 0i64, 1i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
 
     if s.dropdown_open {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
@@ -800,6 +1271,11 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
         return apply_msg(mut s, .DropdownOpen, now_ns)
     }
 
+    if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .GameEnter, now_ns) }
+    if is_key(ev, 'f') || is_key(ev, 'F') { return apply_msg(mut s, .SignalEnter, now_ns) }
+    if is_key(ev, '3') { return apply_msg(mut s, .LabEnter, now_ns) }
+    if is_key(ev, 'm') || is_key(ev, 'M') { return apply_msg(mut s, .MonitorEnter, now_ns) }
+    if is_key(ev, 'a') || is_key(ev, 'A') { return apply_msg(mut s, .PaintEnter, now_ns) }
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }

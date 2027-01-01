@@ -1,0 +1,1016 @@
+/// Live System Monitor state, read-only Linux `/proc` sampler, and responsive
+/// full-screen TUI instrument console (`80x24` and `120x40+`, all 8 themes + Mono).
+namespace blood_tui_demo
+
+pub const MIN_MON_COLS: u16 = 80u16
+pub const MIN_MON_ROWS: u16 = 20u16
+pub const MON_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000u64 // ~1.0s live refresh cadence
+pub const MON_MAX_DELTA_NS: u64 = 10_000_000_000u64      // >10s gap (e.g. long pause) resets rate baseline
+
+/// Live System Monitor state (history rings, current metrics, sortable process table).
+pub struct MonitorState {
+    pub active_entered: bool = false,
+    pub paused: bool = false,
+    pub supported: bool = true,
+    pub status_note: str = "",
+
+    pub sample_count: u64 = 0u64,
+    pub last_sample_ns: u64 = 0u64,
+    pub reset_baseline_next: bool = false,
+
+    // Independent per-source rate readiness & baseline timestamps/counters
+    pub cpu_rates_ready: bool = false,
+    pub disk_rates_ready: bool = false,
+    pub net_rates_ready: bool = false,
+    pub proc_rates_ready: bool = false,
+
+    pub prev_cpu_valid: bool = false,
+    pub prev_cpu_ns: u64 = 0u64,
+    pub prev_cpu_agg: CpuCounter = CpuCounter {},
+    pub prev_cpu_cores: Vec<CpuCounter> = [],
+    pub prev_disk_valid: bool = false,
+    pub prev_disk_ns: u64 = 0u64,
+    pub prev_disk_rsec: u64 = 0u64,
+    pub prev_disk_wsec: u64 = 0u64,
+    pub prev_net_valid: bool = false,
+    pub prev_net_ns: u64 = 0u64,
+    pub prev_net_rx: u64 = 0u64,
+    pub prev_net_tx: u64 = 0u64,
+    pub prev_proc_valid: bool = false,
+    pub prev_proc_ns: u64 = 0u64,
+    pub prev_proc_ticks: Vec<PrevProcTick> = [],
+
+    // Current computed readings
+    pub cpu_valid: bool = false,
+    pub cpu_agg_x10: u64 = 0u64,
+    pub core_pcts_x10: Vec<u64> = [],
+    pub core_page: u64 = 0u64,
+
+    pub mem: MemSnapshot = MemSnapshot {},
+
+    pub disk_valid: bool = false,
+    pub disk_read_bps: u64 = 0u64,
+    pub disk_write_bps: u64 = 0u64,
+    pub disk_dev_count: u64 = 0u64,
+    pub disk_primary: str = "",
+
+    pub net_valid: bool = false,
+    pub net_rx_bps: u64 = 0u64,
+    pub net_tx_bps: u64 = 0u64,
+    pub net_iface_count: u64 = 0u64,
+    pub net_excluded_virt: bool = false,
+    pub net_primary: str = "",
+
+    // Rolling 60-sample sparkline histories
+    pub hist_cpu: Vec<u64> = [],
+    pub hist_mem: Vec<u64> = [],
+    pub hist_disk_r: Vec<u64> = [],
+    pub hist_disk_w: Vec<u64> = [],
+    pub hist_net_rx: Vec<u64> = [],
+    pub hist_net_tx: Vec<u64> = [],
+
+    // Sortable, scrollable process table
+    pub procs_readable: bool = false,
+    pub procs: Vec<ProcRow> = [],
+    pub sort_key: ProcSort = .Cpu,
+    pub sort_desc: bool = true,
+    pub selected_idx: u64 = 0u64,
+    pub scroll_top: u64 = 0u64,
+    pub last_visible_rows: u64 = 8u64,
+}
+
+pub fn MonitorState.new() -> MonitorState {
+    MonitorState {}
+}
+
+pub fn MonitorState.start() -> MonitorState {
+    MonitorState { active_entered: true }
+}
+
+/// Computes exact visible process table rows for a given terminal geometry.
+pub fn monitor_visible_rows(cols: u16, rows: u16) -> u64 {
+    let wide = cols >= 108u16 && rows >= 32u16
+    let top_h: u16 = if wide { 15u16 } else { 10u16 }
+    let proc_h = if rows > top_h + 2u16 { rows - top_h - 2u16 } else { 5u16 }
+    if proc_h > 4u16 { (proc_h - 4u16).to_u64() } else { 1u64 }
+}
+
+priv fn push_hist(mut hist: Vec<u64>, val: u64) {
+    if hist.len() >= MON_HIST_LEN {
+        // Shift left by 1 to keep compact fixed cap (`<= 60` entries)
+        for i in 1..hist.len() {
+            hist[i - 1u64] = hist[i]
+        }
+        hist[hist.len() - 1u64] = val
+    } else {
+        hist.push(val)
+    }
+}
+
+priv fn hist_max(hist: [u64], floor_val: u64) -> u64 {
+    let m = floor_val
+    for i in 0..hist.len {
+        if hist[i] > m { m = hist[i] }
+    }
+    m
+}
+
+/// Returns `true` iff a live sample is due (`sample_count == 0` or `>= 1.0s` since last sample)
+/// while unpaused and terminal meets minimum size. Prevents double-sampling on repeated redraws.
+pub fn should_sample_monitor(mon: MonitorState, now_ns: u64, cols: u16, rows: u16) -> bool {
+    if mon.paused || cols < MIN_MON_COLS || rows < MIN_MON_ROWS { return false }
+    if mon.sample_count == 0u64 { return true }
+    if now_ns <= mon.last_sample_ns { return false }
+    (now_ns - mon.last_sample_ns) >= MON_SAMPLE_INTERVAL_NS
+}
+
+/// Pure state transition applying one parsed `HostSnapshot` at timestamp `now_ns`.
+/// Computes rates independently per source from counter deltas and elapsed time, clearing stale
+/// baselines on missing reads or pause/resume so each source warms up cleanly without spurious spikes.
+pub fn apply_monitor_snapshot(mut mon: MonitorState, move snap: HostSnapshot, now_ns: u64) {
+    let reset_all = mon.sample_count == 0u64 || mon.reset_baseline_next
+
+    mon.last_sample_ns = now_ns
+    mon.sample_count += 1u64
+    mon.reset_baseline_next = false
+    mon.supported = snap.supported
+    mon.status_note = snap.status_note.clone()
+
+    if !snap.supported {
+        mon.cpu_valid = false
+        mon.cpu_rates_ready = false
+        mon.prev_cpu_valid = false
+        mon.prev_cpu_cores.clear()
+        mon.mem = MemSnapshot {}
+        mon.disk_valid = false
+        mon.disk_rates_ready = false
+        mon.prev_disk_valid = false
+        mon.net_valid = false
+        mon.net_rates_ready = false
+        mon.prev_net_valid = false
+        mon.procs_readable = false
+        mon.proc_rates_ready = false
+        mon.prev_proc_valid = false
+        mon.prev_proc_ticks.clear()
+        mon.procs.clear()
+        return
+    }
+
+    // 1. CPU aggregate + per-core deltas (independent baseline & readiness)
+    if snap.cpu.valid {
+        mon.cpu_valid = true
+        let n_cores = snap.cpu.cores.len()
+        let dt_cpu = if !reset_all && mon.prev_cpu_valid && now_ns > mon.prev_cpu_ns { now_ns - mon.prev_cpu_ns } else { 0u64 }
+        let can_delta = dt_cpu > 0u64 && dt_cpu <= MON_MAX_DELTA_NS
+        if can_delta {
+            mon.cpu_agg_x10 = cpu_delta_pct_x10(mon.prev_cpu_agg, snap.cpu.agg)
+            mon.core_pcts_x10.clear()
+            for i in 0..n_cores {
+                let pct = if i < mon.prev_cpu_cores.len() {
+                    cpu_delta_pct_x10(mon.prev_cpu_cores[i], snap.cpu.cores[i])
+                } else {
+                    0u64
+                }
+                mon.core_pcts_x10.push(pct)
+            }
+            push_hist(mut mon.hist_cpu, mon.cpu_agg_x10)
+            mon.cpu_rates_ready = true
+        } else {
+            // First sample, recovery after missing read, or post-pause baseline resync
+            if !mon.prev_cpu_valid || mon.core_pcts_x10.len() != n_cores {
+                mon.core_pcts_x10 = Vec.filled<u64>(n_cores, 0u64)
+            }
+        }
+        mon.prev_cpu_valid = true
+        mon.prev_cpu_ns = now_ns
+        mon.prev_cpu_agg = snap.cpu.agg
+        mon.prev_cpu_cores = move snap.cpu.cores
+    } else {
+        mon.cpu_valid = false
+        mon.cpu_rates_ready = false
+        mon.prev_cpu_valid = false
+        mon.prev_cpu_cores.clear()
+    }
+
+    // 2. Memory & Swap (instantaneous from `/proc/meminfo`, available even on first sample!)
+    mon.mem = snap.mem
+    if mon.mem.valid && mon.mem.mem_total_kb > 0u64 {
+        let mem_pct_x10 = std.num.min<u64>(1000u64, (mon.mem.mem_used_kb * 1000u64) / mon.mem.mem_total_kb)
+        push_hist(mut mon.hist_mem, mem_pct_x10)
+    }
+
+    // 3. Disk Read/Write I/O (`512` bytes per sector, independent baseline & readiness)
+    if snap.disk.valid {
+        mon.disk_valid = true
+        mon.disk_dev_count = snap.disk.device_count
+        mon.disk_primary = snap.disk.primary_name.clone()
+        let dt_disk = if !reset_all && mon.prev_disk_valid && now_ns > mon.prev_disk_ns { now_ns - mon.prev_disk_ns } else { 0u64 }
+        if dt_disk > 0u64 && dt_disk <= MON_MAX_DELTA_NS {
+            mon.disk_read_bps = rate_bytes_per_sec(mon.prev_disk_rsec, snap.disk.read_sectors, 512u64, dt_disk)
+            mon.disk_write_bps = rate_bytes_per_sec(mon.prev_disk_wsec, snap.disk.write_sectors, 512u64, dt_disk)
+            push_hist(mut mon.hist_disk_r, mon.disk_read_bps)
+            push_hist(mut mon.hist_disk_w, mon.disk_write_bps)
+            mon.disk_rates_ready = true
+        }
+        mon.prev_disk_valid = true
+        mon.prev_disk_ns = now_ns
+        mon.prev_disk_rsec = snap.disk.read_sectors
+        mon.prev_disk_wsec = snap.disk.write_sectors
+    } else {
+        mon.disk_valid = false
+        mon.disk_rates_ready = false
+        mon.prev_disk_valid = false
+    }
+
+    // 4. Network RX/TX I/O (independent baseline & readiness)
+    if snap.net.valid {
+        mon.net_valid = true
+        mon.net_iface_count = snap.net.iface_count
+        mon.net_excluded_virt = snap.net.excluded_virt
+        mon.net_primary = snap.net.primary_name.clone()
+        let dt_net = if !reset_all && mon.prev_net_valid && now_ns > mon.prev_net_ns { now_ns - mon.prev_net_ns } else { 0u64 }
+        if dt_net > 0u64 && dt_net <= MON_MAX_DELTA_NS {
+            mon.net_rx_bps = rate_bytes_per_sec(mon.prev_net_rx, snap.net.rx_bytes, 1u64, dt_net)
+            mon.net_tx_bps = rate_bytes_per_sec(mon.prev_net_tx, snap.net.tx_bytes, 1u64, dt_net)
+            push_hist(mut mon.hist_net_rx, mon.net_rx_bps)
+            push_hist(mut mon.hist_net_tx, mon.net_tx_bps)
+            mon.net_rates_ready = true
+        }
+        mon.prev_net_valid = true
+        mon.prev_net_ns = now_ns
+        mon.prev_net_rx = snap.net.rx_bytes
+        mon.prev_net_tx = snap.net.tx_bytes
+    } else {
+        mon.net_valid = false
+        mon.net_rates_ready = false
+        mon.prev_net_valid = false
+    }
+
+    // 5. Processes (PID-reuse-safe CPU% via `starttime`, independent baseline & readiness)
+    mon.procs_readable = snap.procs_readable
+    if snap.procs_readable {
+        let dt_proc = if !reset_all && mon.prev_proc_valid && now_ns > mon.prev_proc_ns { now_ns - mon.prev_proc_ns } else { 0u64 }
+        let can_proc_delta = dt_proc > 0u64 && dt_proc <= MON_MAX_DELTA_NS
+        let n_cores = std.num.max<u64>(1u64, if mon.core_pcts_x10.len() > 0u64 { mon.core_pcts_x10.len() } else { MON_MAX_CORES })
+        let next_rows = Vec.with_capacity<ProcRow>(snap.procs.len())
+        let next_ticks = Vec.with_capacity<PrevProcTick>(snap.procs.len())
+        for i in 0..snap.procs.len() {
+            let rp = snap.procs[i]
+            let cpu_x10 = if can_proc_delta {
+                lookup_proc_cpu_x10(mon.prev_proc_ticks.view_of(), rp.pid, rp.starttime, rp.cpu_ticks, dt_proc, n_cores)
+            } else {
+                0u64
+            }
+            next_rows.push(ProcRow {
+                pid: rp.pid,
+                name: rp.comm.clone(),
+                state_ch: rp.state_ch,
+                cpu_x10,
+                rss_kb: rp.rss_kb,
+            })
+            next_ticks.push(PrevProcTick {
+                pid: rp.pid,
+                starttime: rp.starttime,
+                cpu_ticks: rp.cpu_ticks,
+            })
+        }
+        // Keep `prev_proc_ticks` sorted by PID for O(log N) binary search on next sample
+        next_ticks.sort_by(|a: PrevProcTick, b: PrevProcTick| -> std.Ordering {
+            if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal }
+        })
+        mon.prev_proc_valid = true
+        mon.prev_proc_ns = now_ns
+        mon.prev_proc_ticks = move next_ticks
+        if can_proc_delta { mon.proc_rates_ready = true }
+        sort_proc_rows(mut next_rows, mon.sort_key, mon.sort_desc)
+        mon.procs = move next_rows
+        clamp_monitor_selection(mut mon)
+    } else {
+        mon.procs.clear()
+        mon.proc_rates_ready = false
+        mon.prev_proc_valid = false
+        mon.prev_proc_ticks.clear()
+        mon.selected_idx = 0u64
+        mon.scroll_top = 0u64
+    }
+}
+
+/// Keeps `selected_idx` and `scroll_top` cleanly bounded to the current process list.
+pub fn clamp_monitor_selection(mut mon: MonitorState) {
+    let total = mon.procs.len()
+    if total == 0u64 {
+        mon.selected_idx = 0u64
+        mon.scroll_top = 0u64
+        return
+    }
+    if mon.selected_idx >= total {
+        mon.selected_idx = total - 1u64
+    }
+    let vis = std.num.max<u64>(1u64, mon.last_visible_rows)
+    if mon.selected_idx < mon.scroll_top {
+        mon.scroll_top = mon.selected_idx
+    } else if mon.selected_idx >= mon.scroll_top + vis {
+        mon.scroll_top = mon.selected_idx - vis + 1u64
+    }
+    let max_scroll = if total > vis { total - vis } else { 0u64 }
+    if mon.scroll_top > max_scroll {
+        mon.scroll_top = max_scroll
+    }
+}
+
+/// Scrolls the process selection by `delta` rows (works even while paused).
+pub fn monitor_scroll(mut mon: MonitorState, delta: i64) -> bool {
+    let total = mon.procs.len()
+    if total == 0u64 { return false }
+    let cur = mon.selected_idx.to_i64()
+    let next = std.num.clamp<i64>(cur + delta, 0i64, (total - 1u64).to_i64()).to_u64()
+    if next == mon.selected_idx { return false }
+    mon.selected_idx = next
+    clamp_monitor_selection(mut mon)
+    true
+}
+
+pub fn monitor_jump(mut mon: MonitorState, to_end: bool) -> bool {
+    let total = mon.procs.len()
+    if total == 0u64 { return false }
+    let next = if to_end { total - 1u64 } else { 0u64 }
+    if next == mon.selected_idx { return false }
+    mon.selected_idx = next
+    clamp_monitor_selection(mut mon)
+    true
+}
+
+/// Cycles sort column (`CPU -> RAM -> PID -> NAME`) and re-sorts immediately.
+pub fn monitor_cycle_sort(mut mon: MonitorState) {
+    mon.sort_key = mon.sort_key.next()
+    mon.sort_desc = match mon.sort_key {
+        .Cpu | .Ram => true,
+        .Pid | .Name => false,
+    }
+    sort_proc_rows(mut mon.procs, mon.sort_key, mon.sort_desc)
+    mon.selected_idx = 0u64
+    mon.scroll_top = 0u64
+}
+
+/// Selects a specific sort key (pressing the active key toggles ascending/descending).
+pub fn monitor_set_sort(mut mon: MonitorState, key: ProcSort) {
+    if mon.sort_key == key {
+        mon.sort_desc = !mon.sort_desc
+    } else {
+        mon.sort_key = key
+        mon.sort_desc = match key {
+            .Cpu | .Ram => true,
+            .Pid | .Name => false,
+        }
+    }
+    sort_proc_rows(mut mon.procs, mon.sort_key, mon.sort_desc)
+    mon.selected_idx = 0u64
+    mon.scroll_top = 0u64
+}
+
+/// Toggles ascending / descending sort order immediately.
+pub fn monitor_toggle_order(mut mon: MonitorState) {
+    mon.sort_desc = !mon.sort_desc
+    sort_proc_rows(mut mon.procs, mon.sort_key, mon.sort_desc)
+    mon.selected_idx = 0u64
+    mon.scroll_top = 0u64
+}
+
+/// Advances the per-core display page (for viewing all 24+ cores cleanly at 80x24).
+pub fn monitor_next_core_page(mut mon: MonitorState) {
+    mon.core_page += 1u64
+}
+
+// ============================================================================
+// Read-Only Local Linux `/proc` & `/sys/block` Host Sampler
+// ============================================================================
+
+priv fn read_file_reusing(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    try {
+        std.sys.Fs.read_into(path, mut buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads real read-only host metrics directly from Linux `/proc` and `/sys/block`
+/// without shelling out, elevating privileges, or faking unavailable data.
+pub fn read_linux_host_snapshot() -> HostSnapshot needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return HostSnapshot {
+            supported: false,
+            status_note: "Live Linux /proc metrics unavailable on this OS",
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+
+    let cpu = if read_file_reusing("/proc/stat", mut buf) {
+        parse_proc_stat(buf.view_of())
+    } else {
+        CpuSnapshot {}
+    }
+
+    let mem = if read_file_reusing("/proc/meminfo", mut buf) {
+        parse_proc_meminfo(buf.view_of())
+    } else {
+        MemSnapshot {}
+    }
+
+    let sys_block: Vec<str> = []
+    try {
+        let blk_entries = std.sys.Fs.list("/sys/block")?
+        for i in 0..blk_entries.len() {
+            sys_block.push(blk_entries[i].name.clone())
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+
+    let disk = if read_file_reusing("/proc/diskstats", mut buf) {
+        parse_proc_diskstats(buf.view_of(), sys_block.view_of())
+    } else {
+        DiskSnapshot {}
+    }
+
+    let net = if read_file_reusing("/proc/net/dev", mut buf) {
+        parse_proc_net_dev(buf.view_of())
+    } else {
+        NetSnapshot {}
+    }
+
+    // Enumerate `/proc/<pid>/stat` reusing one buffer; tolerate exits & permission errors cleanly
+    let procs: Vec<RawProc> = []
+    let procs_ok = false
+    let pbuf = std.bytes.Bytes.with_capacity(1024u64)
+    try {
+        let entries = std.sys.Fs.list("/proc")?
+        procs_ok = true
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            if is_all_digits(name) {
+                let path = "/proc/${name}/stat"
+                if read_file_reusing(path, mut pbuf) {
+                    if parse_proc_pid_stat(pbuf.view_of()) is .Some(rp) {
+                        procs.push(move rp)
+                    }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+
+    let any_ok = cpu.valid || mem.valid || disk.valid || net.valid || procs_ok
+    HostSnapshot {
+        supported: any_ok,
+        status_note: if any_ok { "" } else { "Unable to read /proc on this host" },
+        cpu: move cpu,
+        mem,
+        disk: move disk,
+        net: move net,
+        procs: move procs,
+        procs_readable: procs_ok,
+    }
+}
+
+/// Samples the local Linux host at most once per `MON_SAMPLE_INTERVAL_NS` (`1.0s`)
+/// ONLY while active, unpaused, and above minimum terminal size.
+pub fn sample_monitor_if_due(mut mon: MonitorState, now_ns: u64, cols: u16, rows: u16) needs { std.sys.Fs } {
+    if !should_sample_monitor(mon, now_ns, cols, rows) { return }
+    let snap = read_linux_host_snapshot()
+    apply_monitor_snapshot(mut mon, move snap, now_ns)
+}
+
+// ============================================================================
+// Responsive Full-Screen Live System Monitor View (`80x24` and `120x40+`)
+// ============================================================================
+
+priv fn util_pen(pct_x10: u64, th: tui.Theme, sec: tui.InkPen) -> tui.InkPen {
+    if pct_x10 >= 800u64 {
+        th.danger
+    } else if pct_x10 >= 500u64 {
+        th.warn
+    } else if pct_x10 >= 200u64 {
+        th.accent
+    } else {
+        sec
+    }
+}
+
+priv fn state_char_str(ch: u8) -> str {
+    let arr: [u8; 1] = [ch]
+    let s = std.text.with_capacity(1u64)
+    try { s.push_utf8(arr[0..1])? } catch { std.Malformed { .. } => s.push("?") }
+    s
+}
+
+/// Renders the full-screen Live System Monitor into `v` (pure rendering; zero file I/O).
+pub fn draw_system_monitor(s: State, mut v: tui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let th = resolve_theme(s.palette, v.color_depth())
+    let sec = secondary_pen(s.palette, th)
+    let border = s.frame_style.to_border()
+    let motif = s.palette.glyph()
+    let mon = s.monitor
+
+    v.with_theme(th) { v =>
+        // Clean centered resize notice on undersized terminals
+        if vw < MIN_MON_COLS || vh < MIN_MON_ROWS {
+            v.col_keyed("root", width: .Fill, height: .Fill, justify: .Center, align: .Center, background: th.sunken, padding: .x(1)) { v =>
+                v.text("${motif} LIVE SYSTEM MONITOR", foreground: th.accent.foreground, bold: true)
+                v.text("Need ${MIN_MON_COLS}x${MIN_MON_ROWS}+ (80x24 best)", foreground: th.title.foreground, bold: true)
+                v.text("Current: ${vw}x${vh}", foreground: th.quiet.foreground)
+                v.text("Esc gallery · q quit", foreground: th.text.foreground)
+            }
+            return
+        }
+
+        // Honest unsupported / unreadable `/proc` screen
+        if !mon.supported && mon.sample_count > 0u64 {
+            v.col_keyed("root", width: .Fill, height: .Fill, justify: .Center, align: .Center, background: th.sunken, padding: .x(1)) { v =>
+                v.text("${motif} LIVE SYSTEM MONITOR", foreground: th.title.foreground, bold: true)
+                v.text(mon.status_note, foreground: th.warn.foreground, bold: true)
+                v.text("Read-only local /proc monitor (no synthetic data)", foreground: th.quiet.foreground)
+                v.text("Esc gallery · q quit", foreground: th.text.foreground)
+            }
+            return
+        }
+
+        let wide = vw >= 108u16 && vh >= 32u16
+        let top_h: u16 = if wide { 15u16 } else { 10u16 }
+        let cpu_w: u16 = if wide { 66u16 } else if vw >= 94u16 { 52u16 } else { 44u16 }
+        let right_w = if vw > cpu_w + 1u16 { vw - cpu_w - 1u16 } else { 20u16 }
+        let mem_h: u16 = if wide { 7u16 } else { 5u16 }
+        let io_h: u16 = if top_h > mem_h { top_h - mem_h } else { 4u16 }
+        let proc_h = if vh > top_h + 2u16 { vh - top_h - 2u16 } else { 5u16 }
+        let vis_rows: u64 = if proc_h > 4u16 { (proc_h - 4u16).to_u64() } else { 1u64 }
+
+        let n_cores = mon.core_pcts_x10.len()
+        let mem_pct_x10 = if mon.mem.valid && mon.mem.mem_total_kb > 0u64 {
+            std.num.min<u64>(1000u64, (mon.mem.mem_used_kb * 1000u64) / mon.mem.mem_total_kb)
+        } else {
+            0u64
+        }
+        let swap_pct_x10 = if mon.mem.valid && mon.mem.swap_total_kb > 0u64 {
+            std.num.min<u64>(1000u64, (mon.mem.swap_used_kb * 1000u64) / mon.mem.swap_total_kb)
+        } else {
+            0u64
+        }
+
+        let cpu_badge = if !mon.cpu_valid {
+            "CPU N/A"
+        } else if !mon.cpu_rates_ready {
+            "CPU --"
+        } else {
+            "CPU ${format_pct_x10(mon.cpu_agg_x10)}"
+        }
+        let mem_badge = if mon.mem.valid {
+            "MEM ${mem_pct_x10 / 10u64}%"
+        } else {
+            "MEM N/A"
+        }
+        let proc_badge = if mon.procs_readable {
+            "PROCS ${mon.procs.len()}"
+        } else {
+            "PROCS N/A"
+        }
+        let hud_gap: u8 = if vw >= 100u16 { 2u8 } else { 1u8 }
+
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            // Row 0: Live System Monitor status bar
+            v.row_keyed("mon_hud", width: .Fill, height: .fixed(1u16), gap: hud_gap, background: th.raised, padding: .x(1)) { v =>
+                v.text("${motif} LIVE SYSTEM MONITOR", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                v.text(cpu_badge, foreground: util_pen(mon.cpu_agg_x10, th, sec).foreground, bold: true)
+                v.text(mem_badge, foreground: util_pen(mem_pct_x10, th, th.ok).foreground, bold: true)
+                v.text(proc_badge, foreground: th.text.foreground)
+                if vw >= 104u16 {
+                    v.badge(s.palette.short_name(), pen_style(th.accent, th.selected, true))
+                    v.text("1s /proc", foreground: th.quiet.foreground)
+                }
+                v.spacer(.Fill, .fixed(1u16))
+                let run_lbl = if mon.paused { "PAUSED" } else { "LIVE" }
+                v.badge(run_lbl, pen_style(if mon.paused { th.warn } else { th.ok }, th.sunken, true))
+            }
+
+            // Top Instrument Deck: CPU (left) + Memory/Swap & Disk/Net I/O (right)
+            v.row_keyed("mon_top", width: .Fill, height: .fixed(top_h), gap: 1, background: th.base) { v =>
+                // LEFT: Aggregate CPU sparkline + Per-Core Live Bars (all 24+ cores accessible)
+                v.col_keyed(
+                    "mon_cpu",
+                    width: .fixed(cpu_w),
+                    height: .Fill,
+                    background: th.raised,
+                    border: border,
+                    border_color: th.border,
+                    padding: .x(1),
+                ) { v =>
+                    let cpu_inner_w = if cpu_w > 4u16 { (cpu_w - 4u16).to_u64() } else { 20u64 }
+                    let cols_per_row: u64 = if cpu_inner_w >= 56u64 { 4u64 } else { 3u64 }
+                    let core_rows: u64 = if wide { 6u64 } else { 4u64 }
+                    let per_page = cols_per_row * core_rows
+                    let num_pages = if n_cores == 0u64 { 1u64 } else { (n_cores + per_page - 1u64) / per_page }
+                    let cur_page = mon.core_page % num_pages
+                    let c_start = cur_page * per_page
+                    let c_end = std.num.min<u64>(n_cores, c_start + per_page)
+
+                    let cpu_hdr_right = if !mon.cpu_valid {
+                        "UNAVAILABLE"
+                    } else if num_pages > 1u64 {
+                        let agg_s = if mon.cpu_rates_ready { format_pct_x10(mon.cpu_agg_x10) } else { "--" }
+                        "${agg_s} [c ${cur_page + 1u64}/${num_pages}]"
+                    } else if mon.cpu_rates_ready {
+                        "${format_pct_x10(mon.cpu_agg_x10)} agg"
+                    } else {
+                        "warming..."
+                    }
+                    card_header(mut v, th, "CPU (${n_cores} CORES)", cpu_hdr_right, mon.cpu_rates_ready && mon.cpu_agg_x10 >= 500u64)
+
+                    if !mon.cpu_valid {
+                        v.text("CPU counters unavailable (/proc/stat)", foreground: th.warn.foreground)
+                    } else {
+                        // Aggregate CPU history sparkline
+                        let sp_w = if cpu_inner_w > 13u64 { cpu_inner_w - 13u64 } else { 8u64 }
+                        let agg_s = if mon.cpu_rates_ready { pad_left(format_pct_x10(mon.cpu_agg_x10), 6u64) } else { "  --  " }
+                        v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                            v.span("Hist ", pen_style(th.quiet, th.raised))
+                            v.span(sparkline_str(mon.hist_cpu.view_of(), sp_w, 1000u64), pen_style(th.accent, th.raised, true))
+                            v.span(" ", pen_style(th.quiet, th.raised))
+                            v.span(agg_s, pen_style(util_pen(mon.cpu_agg_x10, th, th.title), th.raised, true))
+                        }
+
+                        if wide {
+                            let peak_cpu = hist_max(mon.hist_cpu.view_of(), mon.cpu_agg_x10)
+                            let range_s = if n_cores > 0u64 { "C${pad2(c_start)}..C${pad2(c_end - 1u64)}" } else { "none" }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("Peak ", pen_style(th.quiet, th.raised))
+                                v.span(format_pct_x10(peak_cpu), pen_style(th.warn, th.raised, true))
+                                v.span("  Showing ${range_s} of ${n_cores} cores  ", pen_style(th.quiet, th.raised))
+                                if num_pages > 1u64 {
+                                    v.span("c next page", pen_style(sec, th.raised, true))
+                                } else {
+                                    v.span("all visible", pen_style(th.ok, th.raised))
+                                }
+                            }
+                            v.divider(foreground: th.border, border: .Single)
+                        }
+
+                        // Per-core bars grid (`3x4 = 12/page` at 80x24; `4x6 = all 24` at 120x40+)
+                        let bar_cells: u64 = if cols_per_row == 4u64 { 5u64 } else { 3u64 }
+                        for r in 0..core_rows {
+                            let row_base = c_start + r * cols_per_row
+                            if row_base >= n_cores { break }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                for col_i in 0..cols_per_row {
+                                    let ci = row_base + col_i
+                                    if ci >= n_cores { break }
+                                    if col_i > 0u64 {
+                                        v.span(if cols_per_row == 4u64 { "  " } else { " " }, pen_style(th.quiet, th.raised))
+                                    }
+                                    let pct = mon.core_pcts_x10[ci]
+                                    let p_whole = (pct + 5u64) / 10u64
+                                    let p_txt = if mon.cpu_rates_ready { pad_left("${p_whole}%", 4u64) } else { "  --" }
+                                    let pen = util_pen(pct, th, sec)
+                                    v.span("C${pad2(ci)} ", pen_style(th.quiet, th.raised))
+                                    v.span(meter_bar(pct, bar_cells), pen_style(pen, th.raised, pct >= 500u64))
+                                    v.span(p_txt, pen_style(if pct >= 500u64 { pen } else { th.text }, th.raised, pct >= 500u64))
+                                }
+                            }
+                        }
+
+                        // Compact page / status line at bottom of CPU card
+                        if !wide {
+                            let note = if num_pages > 1u64 {
+                                "C${pad2(c_start)}..C${pad2(c_end - 1u64)} · press c for page ${((cur_page + 1u64) % num_pages) + 1u64}/${num_pages}"
+                            } else if !mon.cpu_rates_ready {
+                                "First sample baseline · rates in 1s"
+                            } else {
+                                "All ${n_cores} cores visible · /proc/stat"
+                            }
+                            v.text(note, foreground: th.quiet.foreground)
+                        } else {
+                            let hot_core: u64 = 0u64
+                            let hot_pct: u64 = 0u64
+                            for ci in 0..n_cores {
+                                if mon.core_pcts_x10[ci] > hot_pct {
+                                    hot_pct = mon.core_pcts_x10[ci]
+                                    hot_core = ci
+                                }
+                            }
+                            let foot_s = if mon.cpu_rates_ready {
+                                "Busiest core: C${pad2(hot_core)} (${format_pct_x10(hot_pct)}) · Source: /proc/stat"
+                            } else {
+                                "Collecting initial 1s baseline from /proc/stat..."
+                            }
+                            v.text(foot_s, foreground: th.quiet.foreground)
+                        }
+                    }
+                }
+
+                // RIGHT: Memory & Swap card + Disk & Network I/O card
+                v.col_keyed("mon_right", width: .Fill, height: .Fill, background: th.base) { v =>
+                    let r_inner_w = if right_w > 4u16 { (right_w - 4u16).to_u64() } else { 18u64 }
+
+                    // Memory & Swap Card
+                    v.col_keyed(
+                        "mon_mem",
+                        width: .Fill,
+                        height: .fixed(mem_h),
+                        background: th.raised,
+                        border: border,
+                        border_color: th.border,
+                        padding: .x(1),
+                    ) { v =>
+                        let mem_basis = if !mon.mem.valid {
+                            "N/A"
+                        } else if mon.mem.mem_avail_used {
+                            "MemAvail"
+                        } else {
+                            "Free+Cache"
+                        }
+                        card_header(mut v, th, "MEMORY & SWAP", mem_basis, mem_pct_x10 >= 800u64)
+
+                        if !mon.mem.valid {
+                            v.text("Memory unavailable (/proc/meminfo)", foreground: th.warn.foreground)
+                        } else {
+                            let bar_n: u64 = if wide { 14u64 } else { 7u64 }
+                            let used_s = format_kib(mon.mem.mem_used_kb)
+                            let tot_s = format_kib(mon.mem.mem_total_kb)
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("RAM ", pen_style(th.title, th.raised, true))
+                                v.span(meter_bar(mem_pct_x10, bar_n), pen_style(util_pen(mem_pct_x10, th, th.ok), th.raised, true))
+                                v.span(" ${used_s}/${tot_s} ${mem_pct_x10 / 10u64}%", pen_style(th.text, th.raised))
+                            }
+                            if mon.mem.swap_total_kb == 0u64 {
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("SWP ", pen_style(th.quiet, th.raised, true))
+                                    v.span("No swap configured", pen_style(th.quiet, th.raised))
+                                }
+                            } else {
+                                let su = format_kib(mon.mem.swap_used_kb)
+                                let st = format_kib(mon.mem.swap_total_kb)
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("SWP ", pen_style(th.title, th.raised, true))
+                                    v.span(meter_bar(swap_pct_x10, bar_n), pen_style(util_pen(swap_pct_x10, th, sec), th.raised, swap_pct_x10 > 0u64))
+                                    v.span(" ${su}/${st} ${swap_pct_x10 / 10u64}%", pen_style(th.text, th.raised))
+                                }
+                            }
+                            if wide {
+                                let sp_w = if r_inner_w > 12u64 { r_inner_w - 12u64 } else { 10u64 }
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("Trend ", pen_style(th.quiet, th.raised))
+                                    v.span(sparkline_str(mon.hist_mem.view_of(), sp_w, 1000u64), pen_style(th.ok, th.raised, true))
+                                    v.span(" ${mem_pct_x10 / 10u64}%", pen_style(th.text, th.raised, true))
+                                }
+                                v.text(
+                                    "Buf ${format_kib(mon.mem.buffers_kb)} · Cache ${format_kib(mon.mem.cached_kb)}",
+                                    foreground: th.quiet.foreground,
+                                )
+                            }
+                        }
+                    }
+
+                    // Disk & Network I/O Card
+                    v.col_keyed(
+                        "mon_io",
+                        width: .Fill,
+                        height: .fixed(io_h),
+                        background: th.raised,
+                        border: border,
+                        border_color: th.border,
+                        padding: .x(1),
+                    ) { v =>
+                        let io_tag = if mon.disk_valid && mon.net_valid {
+                            "${mon.disk_dev_count}d · ${mon.net_iface_count}if"
+                        } else if mon.disk_valid {
+                            "${mon.disk_dev_count}d"
+                        } else if mon.net_valid {
+                            "${mon.net_iface_count}if"
+                        } else {
+                            "N/A"
+                        }
+                        card_header(mut v, th, "DISK & NET I/O", io_tag, false)
+
+                        if !wide {
+                            // Compact 80x24 rows: Disk R/W + sparkline, Net RX/TX + sparkline
+                            if !mon.disk_valid {
+                                v.text("DSK Unavailable (/proc/diskstats)", foreground: th.warn.foreground)
+                            } else if !mon.disk_rates_ready {
+                                v.text("DSK warming (1s) · ${mon.disk_primary}", foreground: th.quiet.foreground)
+                            } else {
+                                let d_max = std.num.max<u64>(
+                                    hist_max(mon.hist_disk_r.view_of(), 4096u64),
+                                    hist_max(mon.hist_disk_w.view_of(), 4096u64),
+                                )
+                                let sp_n: u64 = if r_inner_w > 24u64 { r_inner_w - 24u64 } else { 4u64 }
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("DSK ", pen_style(th.title, th.raised, true))
+                                    v.span("R${pad_left(format_bps(mon.disk_read_bps), 7u64)}", pen_style(sec, th.raised))
+                                    v.span(" W${pad_left(format_bps(mon.disk_write_bps), 7u64)} ", pen_style(th.warn, th.raised))
+                                    v.span(sparkline_str(mon.hist_disk_w.view_of(), sp_n, d_max), pen_style(th.accent, th.raised, true))
+                                }
+                            }
+
+                            if !mon.net_valid {
+                                v.text("NET Unavailable (/proc/net/dev)", foreground: th.warn.foreground)
+                            } else if !mon.net_rates_ready {
+                                let nv = if mon.net_excluded_virt { "excl lo/v" } else { "excl lo" }
+                                v.text("NET warming (1s) · ${nv}", foreground: th.quiet.foreground)
+                            } else {
+                                let n_max = std.num.max<u64>(
+                                    hist_max(mon.hist_net_rx.view_of(), 1024u64),
+                                    hist_max(mon.hist_net_tx.view_of(), 1024u64),
+                                )
+                                let sp_n: u64 = if r_inner_w > 24u64 { r_inner_w - 24u64 } else { 4u64 }
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("NET ", pen_style(th.title, th.raised, true))
+                                    v.span("↓${pad_left(format_bps(mon.net_rx_bps), 7u64)}", pen_style(th.ok, th.raised))
+                                    v.span(" ↑${pad_left(format_bps(mon.net_tx_bps), 7u64)} ", pen_style(th.accent, th.raised))
+                                    v.span(sparkline_str(mon.hist_net_rx.view_of(), sp_n, n_max), pen_style(th.ok, th.raised, true))
+                                }
+                            }
+                        } else {
+                            // Wide 120x40+: 4 dedicated high-contrast sparkline charts + disclosed scope line
+                            let sp_w = if r_inner_w > 18u64 { r_inner_w - 18u64 } else { 12u64 }
+                            let dr_max = hist_max(mon.hist_disk_r.view_of(), 4096u64)
+                            let dw_max = hist_max(mon.hist_disk_w.view_of(), 4096u64)
+                            let nr_max = hist_max(mon.hist_net_rx.view_of(), 1024u64)
+                            let nt_max = hist_max(mon.hist_net_tx.view_of(), 1024u64)
+
+                            let dr_txt = if !mon.disk_valid { "    N/A" } else if !mon.disk_rates_ready { "     --" } else { pad_left(format_bps(mon.disk_read_bps), 8u64) }
+                            let dw_txt = if !mon.disk_valid { "    N/A" } else if !mon.disk_rates_ready { "     --" } else { pad_left(format_bps(mon.disk_write_bps), 8u64) }
+                            let nr_txt = if !mon.net_valid { "    N/A" } else if !mon.net_rates_ready { "     --" } else { pad_left(format_bps(mon.net_rx_bps), 8u64) }
+                            let nt_txt = if !mon.net_valid { "    N/A" } else if !mon.net_rates_ready { "     --" } else { pad_left(format_bps(mon.net_tx_bps), 8u64) }
+
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("DSK RD ", pen_style(th.quiet, th.raised))
+                                v.span("${dr_txt} ", pen_style(sec, th.raised, true))
+                                v.span(sparkline_str(mon.hist_disk_r.view_of(), sp_w, dr_max), pen_style(sec, th.raised, true))
+                            }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("DSK WR ", pen_style(th.quiet, th.raised))
+                                v.span("${dw_txt} ", pen_style(th.warn, th.raised, true))
+                                v.span(sparkline_str(mon.hist_disk_w.view_of(), sp_w, dw_max), pen_style(th.warn, th.raised, true))
+                            }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("NET RX ", pen_style(th.quiet, th.raised))
+                                v.span("${nr_txt} ", pen_style(th.ok, th.raised, true))
+                                v.span(sparkline_str(mon.hist_net_rx.view_of(), sp_w, nr_max), pen_style(th.ok, th.raised, true))
+                            }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("NET TX ", pen_style(th.quiet, th.raised))
+                                v.span("${nt_txt} ", pen_style(th.accent, th.raised, true))
+                                v.span(sparkline_str(mon.hist_net_tx.view_of(), sp_w, nt_max), pen_style(th.accent, th.raised, true))
+                            }
+                            let d_scope = if !mon.disk_valid {
+                                "n/a"
+                            } else if mon.disk_dev_count == 1u64 {
+                                "${mon.disk_primary}"
+                            } else {
+                                "sum(${mon.disk_dev_count}d)"
+                            }
+                            let n_scope = if !mon.net_valid {
+                                "n/a"
+                            } else if mon.net_iface_count == 1u64 {
+                                "${mon.net_primary}"
+                            } else {
+                                "sum(${mon.net_iface_count}if)"
+                            }
+                            let scope_line = if r_inner_w >= 46u64 {
+                                let nf = if mon.net_excluded_virt { "excl lo/virt" } else { "excl lo" }
+                                "Scope: ${d_scope} whole · ${n_scope} ${nf}"
+                            } else {
+                                let nf = if mon.net_excluded_virt { "filtered" } else { "excl lo" }
+                                "${d_scope} whole · ${n_scope} ${nf}"
+                            }
+                            v.text(scope_line, foreground: th.quiet.foreground)
+                        }
+                    }
+                }
+            }
+
+            // Bottom Full-Width Card: Sortable, Scrollable Live Process Table
+            v.col_keyed(
+                "mon_procs",
+                width: .Fill,
+                height: .Fill,
+                background: th.raised,
+                border: border,
+                border_color: th.border_focus,
+                padding: .x(1),
+            ) { v =>
+                let total_p = mon.procs.len()
+                let dir_ch = if mon.sort_desc { "▼" } else { "▲" }
+                let row_pos = if total_p == 0u64 { "0/0" } else { "${mon.selected_idx + 1u64}/${total_p}" }
+                let proc_right = "Sort ${mon.sort_key.label()}${dir_ch} · Row ${row_pos}"
+                card_header(mut v, th, "PROCESSES (${total_p})", proc_right, false)
+
+                let tbl_w = if vw > 4u16 { (vw - 4u16).to_u64() } else { 40u64 }
+                let show_extra = tbl_w >= 92u64
+                let pid_w: u64 = 7u64
+                let st_w: u64 = 3u64
+                let cpu_w: u64 = 8u64
+                let rss_w: u64 = 9u64
+                let mem_w: u64 = if show_extra { 8u64 } else { 0u64 }
+                let bar_w: u64 = if show_extra { 10u64 } else { 0u64 }
+                let fixed_w = 2u64 + pid_w + 2u64 + st_w + 2u64 + cpu_w + 2u64 + rss_w + (if show_extra { 2u64 + mem_w + 2u64 + bar_w } else { 0u64 }) + 2u64
+                let name_w = if tbl_w > fixed_w + 8u64 { std.num.min<u64>(24u64, tbl_w - fixed_w) } else { 14u64 }
+
+                // Column header with active sort arrow highlighted
+                let h_pid = if mon.sort_key is .Pid { "PID${dir_ch}" } else { "PID" }
+                let h_name = if mon.sort_key is .Name { "NAME (comm)${dir_ch}" } else { "NAME (comm)" }
+                let h_cpu = if mon.sort_key is .Cpu { "CPU%${dir_ch}" } else { "CPU%" }
+                let h_rss = if mon.sort_key is .Ram { "RSS${dir_ch}" } else { "RSS" }
+
+                v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+                    v.span("  ", pen_style(th.quiet, th.sunken))
+                    v.span(pad_left(h_pid, pid_w), pen_style(if mon.sort_key is .Pid { th.warn } else { th.quiet }, th.sunken, mon.sort_key is .Pid))
+                    v.span("  ", pen_style(th.quiet, th.sunken))
+                    v.span(pad_right_trunc(h_name, name_w), pen_style(if mon.sort_key is .Name { th.warn } else { th.quiet }, th.sunken, mon.sort_key is .Name))
+                    v.span("  ST  ", pen_style(th.quiet, th.sunken))
+                    v.span(pad_left(h_cpu, cpu_w), pen_style(if mon.sort_key is .Cpu { th.warn } else { th.quiet }, th.sunken, mon.sort_key is .Cpu))
+                    v.span("  ", pen_style(th.quiet, th.sunken))
+                    v.span(pad_left(h_rss, rss_w), pen_style(if mon.sort_key is .Ram { th.warn } else { th.quiet }, th.sunken, mon.sort_key is .Ram))
+                    if show_extra {
+                        v.span("  ", pen_style(th.quiet, th.sunken))
+                        v.span(pad_left("MEM%", mem_w), pen_style(th.quiet, th.sunken))
+                        v.span("  ", pen_style(th.quiet, th.sunken))
+                        v.span(pad_right_trunc("LOAD", bar_w), pen_style(th.quiet, th.sunken))
+                    }
+                }
+
+                if !mon.procs_readable {
+                    v.text("Process list unavailable (/proc unreadable)", foreground: th.warn.foreground)
+                } else if total_p == 0u64 {
+                    v.text("No processes visible", foreground: th.quiet.foreground)
+                } else {
+                    let start = std.num.min<u64>(mon.scroll_top, total_p)
+                    let end = std.num.min<u64>(total_p, start + vis_rows)
+                    for idx in start..end {
+                        let pr = mon.procs[idx]
+                        let is_sel = idx == mon.selected_idx
+                        let row_bg = if is_sel { th.selected } else { th.raised }
+                        let mark = if is_sel { "▸ " } else { "  " }
+                        let name_pen = if is_sel { th.title } else { th.text }
+                        let cpu_s = if mon.proc_rates_ready { format_pct_x10(pr.cpu_x10) } else { "--" }
+                        let cpu_pen = if is_sel { th.warn } else { util_pen(std.num.min<u64>(1000u64, pr.cpu_x10), th, th.text) }
+                        let rss_s = format_kib(pr.rss_kb)
+                        let st_s = state_char_str(pr.state_ch)
+
+                        v.rich(width: .Fill, height: .fixed(1u16), background: row_bg) { v =>
+                            v.span(mark, pen_style(th.accent, row_bg, true))
+                            v.span(pad_left("${pr.pid}", pid_w), pen_style(if is_sel { th.title } else { th.quiet }, row_bg, is_sel))
+                            v.span("  ", pen_style(th.quiet, row_bg))
+                            v.span(pad_right_trunc(pr.name, name_w), pen_style(name_pen, row_bg, is_sel))
+                            v.span("  ${st_s}   ", pen_style(if pr.state_ch == 82u8 { th.ok } else { th.quiet }, row_bg, pr.state_ch == 82u8))
+                            v.span(pad_left(cpu_s, cpu_w), pen_style(cpu_pen, row_bg, is_sel || pr.cpu_x10 >= 250u64))
+                            v.span("  ", pen_style(th.quiet, row_bg))
+                            v.span(pad_left(rss_s, rss_w), pen_style(if is_sel { th.title } else { sec }, row_bg, is_sel))
+                            if show_extra {
+                                let p_mem_x10 = if mon.mem.valid && mon.mem.mem_total_kb > 0u64 {
+                                    std.num.min<u64>(1000u64, (pr.rss_kb * 1000u64) / mon.mem.mem_total_kb)
+                                } else {
+                                    0u64
+                                }
+                                v.span("  ", pen_style(th.quiet, row_bg))
+                                v.span(pad_left(format_pct_x10(p_mem_x10), mem_w), pen_style(if is_sel { th.title } else { th.quiet }, row_bg, is_sel))
+                                v.span("  ", pen_style(th.quiet, row_bg))
+                                let b_pct = std.num.min<u64>(1000u64, pr.cpu_x10)
+                                v.span(meter_bar(b_pct, bar_w), pen_style(cpu_pen, row_bg, b_pct >= 200u64))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Row: Compact discoverable key strip (zero ellipses at 80x24 and 120x40+)
+            if vw >= 108u16 {
+                let hints: Vec<tui.kit.KeyHint> = [
+                    tui.kit.KeyHint { key: "↑/↓/PgUp/Dn", label: "scroll" },
+                    tui.kit.KeyHint { key: "s/1-4", label: "sort" },
+                    tui.kit.KeyHint { key: "o", label: "asc/desc" },
+                    tui.kit.KeyHint { key: "c", label: "cores" },
+                    tui.kit.KeyHint { key: "p", label: "play/pause" },
+                    tui.kit.KeyHint { key: "t", label: "theme" },
+                    tui.kit.KeyHint { key: "Esc", label: "gallery" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+                tui.kit.key_hints(mut v, "mon_hints", hints)
+            } else {
+                v.row_keyed("mon_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
+                    hint_pair(mut v, th, "↑↓", "scroll")
+                    hint_pair(mut v, th, "s", "sort")
+                    hint_pair(mut v, th, "o", "order")
+                    hint_pair(mut v, th, "c", "cores")
+                    hint_pair(mut v, th, "p", "play/pause")
+                    hint_pair(mut v, th, "t", "theme")
+                    hint_pair(mut v, th, "Esc", "back")
+                    hint_pair(mut v, th, "q", "quit")
+                }
+            }
+        }
+    }
+}

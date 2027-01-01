@@ -1,0 +1,1506 @@
+/// "Signal Hunter" — Original interactive full-screen Blood TUI radio telescope console.
+/// Purely simulated locally and silent. Features a live scrolling spectrum waterfall with
+/// frequency scale, highlighted tuner passband, drifting interference, and vivid beacon carriers;
+/// a Braille sub-pixel continuous oscilloscope over a faint graticule; an aspect-correct circular
+/// rotating azimuth radar with fading phosphor sweep and pulsing linked returns; live numeric
+/// tuner, bandwidth selectivity, gradual message descrambling decoder, timestamped rolling
+/// intercept log, and 8 theme-specific observatories & handcrafted transmissions.
+namespace blood_tui_demo
+
+/// Frequency band in hundredths of MHz (`140.00` .. `148.00 MHz`).
+pub const FREQ_MIN: i64 = 14000i64
+pub const FREQ_MAX: i64 = 14800i64
+pub const FREQ_SPAN: i64 = 800i64
+pub const FREQ_STEP: i64 = 10i64
+pub const SIG_COUNT: u64 = 5u64
+pub const SIG_LOCK_MS: u64 = 1500u64
+
+/// Minimum total terminal dimensions for the Signal Hunter console (`80x24+` recommended).
+pub const MIN_SIG_COLS: u16 = 64u16
+pub const MIN_SIG_ROWS: u16 = 20u16
+
+priv const SIG_MAX_DT_MS: u64 = 120u64
+priv const SIG_MAX_LOGS: u64 = 24u64
+
+/// Five discrete receiver half-bandwidths (`±0.20` .. `±1.20 MHz`, in hundredths of MHz).
+pub const BW_HALF_STEPS: [i64; 5] = [20i64, 35i64, 55i64, 85i64, 120i64]
+pub const BW_COUNT: u8 = 5u8
+
+/// One simulated radio beacon linked across waterfall, oscilloscope, radar, and decoder.
+@derive(Copy)
+pub struct RadioBeacon {
+    pub id: u8,
+    pub freq: i64,
+    pub ideal_bw: u8,
+    pub az_deg: i64,
+    pub range_pct: i64,
+    pub wave_kind: u8,
+    pub has_rfi: bool,
+    pub rfi_offset: i64,
+    pub lock_ms: u64,
+    pub discovered: bool,
+}
+
+/// Timestamped entry in the rolling Intercept Log.
+pub struct LogEntry {
+    pub time_ms: u64,
+    pub text: str,
+    pub highlight: bool,
+}
+
+/// Complete mutable state of one Signal Hunter radio telescope session.
+pub struct SignalState {
+    pub paused: bool = false,
+    pub seed: u64 = DEFAULT_FX_SEED,
+    pub hunt_seq: u64 = 1u64,
+    pub last_ns: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    pub tuner_freq: i64 = 14130i64,
+    pub bw_idx: u8 = 2u8,
+    pub lock_flash_ms: u64 = 0u64,
+    pub all_logged: bool = false,
+    pub last_seek_freq: i64 = -1i64,
+    pub beacons: Vec<RadioBeacon> = [],
+    pub logs: Vec<LogEntry> = [],
+}
+
+/// Formats frequency in hundredths of MHz (e.g. `14235` -> `"142.35"`).
+pub fn format_mhz(freq: i64) -> str {
+    let whole = freq / 100i64
+    let frac = if freq >= 0i64 { freq % 100i64 } else { (-freq) % 100i64 }
+    let f_str = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${f_str}"
+}
+
+priv fn format_bw(bw_idx: u8) -> str {
+    let h = BW_HALF_STEPS[(bw_idx % BW_COUNT).to_u64()]
+    let whole = h / 100i64
+    let frac = h % 100i64
+    let f_str = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+    "±${whole}.${f_str}"
+}
+
+priv fn format_sig_time(ms: u64) -> str {
+    let secs = ms / 1000u64
+    let tenths = (ms % 1000u64) / 100u64
+    if secs >= 100u64 { "${secs}s" }
+    else if secs < 10u64 { "0${secs}.${tenths}s" }
+    else { "${secs}.${tenths}s" }
+}
+
+/// Theme-specific observatory title for the console header.
+pub fn observatory_title(p: Palette) -> str {
+    match p {
+        .AuroraIce => "POLAR ARRAY",
+        .NeonDusk => "NEON INTERCEPT",
+        .BloodRed => "GHOST FREQUENCY",
+        .Emerald => "BIO-ARRAY LAB",
+        .Amber => "AMBER WATCH",
+        .Cobalt => "COBALT ARRAY",
+        .Ivory => "STUDIO ARRAY",
+        .Crimson => "SIGNAL HUNTER",
+    }
+}
+
+/// Theme-specific station callsign for beacon index `0..4`.
+pub fn station_callsign(p: Palette, idx: u64) -> str {
+    let i = idx % SIG_COUNT
+    match p {
+        .AuroraIce => match i {
+            0 => "ICE-01",
+            1 => "BOREAL-4",
+            2 => "FROST-7",
+            3 => "POLAR-9",
+            _ => "THULE-0",
+        },
+        .NeonDusk => match i {
+            0 => "KOWLOON-3",
+            1 => "ORCHID-8",
+            2 => "SYNTH-12",
+            3 => "VAPOR-5",
+            _ => "MIRAGE-0",
+        },
+        .BloodRed => match i {
+            0 => "CRYPT-01",
+            1 => "SHROUD-4",
+            2 => "VEIL-7",
+            3 => "ASH-9",
+            _ => "REVENANT",
+        },
+        .Emerald => match i {
+            0 => "CANOPY-1",
+            1 => "SPORE-4",
+            2 => "FERN-7",
+            3 => "MOSS-9",
+            _ => "VERDANT",
+        },
+        .Amber => match i {
+            0 => "KILO-1",
+            1 => "AMBER-4",
+            2 => "SOLAR-7",
+            3 => "SPARK-9",
+            _ => "OMEGA-0",
+        },
+        .Cobalt => match i {
+            0 => "LYRA-1",
+            1 => "QUASAR-4",
+            2 => "DRIFT-7",
+            3 => "NEBULA-9",
+            _ => "ZENITH-0",
+        },
+        .Ivory => match i {
+            0 => "MONO-1",
+            1 => "FOLIO-4",
+            2 => "LINE-7",
+            3 => "PAPER-9",
+            _ => "ATELIER",
+        },
+        .Crimson => match i {
+            0 => "HELIOS-1",
+            1 => "VULCAN-4",
+            2 => "EMBER-7",
+            3 => "FORGE-9",
+            _ => "CINDER-0",
+        },
+    }
+}
+
+/// Theme-specific handcrafted fictional transmission text for beacon index `0..4`.
+pub fn station_transmission(p: Palette, idx: u64) -> str {
+    let i = idx % SIG_COUNT
+    match p {
+        .AuroraIce => match i {
+            0 => "Ice shelf calving 12km north. Geomagnetic aurora peaking.",
+            1 => "Core depth 940m hit pocket of ancient trapped solar dust.",
+            2 => "Deep resonant hum beneath pack ice. Repeating every 14s.",
+            3 => "Magnetosphere singing at 144 MHz. Aurora curtain overhead.",
+            _ => "Zero-kelvin receiver nominal. Polar sky clear to zenith.",
+        },
+        .NeonDusk => match i {
+            0 => "Rain-slick rooftops sector 9. Courier jumped metro rail.",
+            1 => "Encrypted holo-billboard hijacked on 48th floor spire.",
+            2 => "Night market frequency shifted. Meet under pink sodium.",
+            3 => "Unmarked hover-barge docking at Pier 7 with lights out.",
+            _ => "City grid voltage spike. All rooftop relays online.",
+        },
+        .BloodRed => match i {
+            0 => "Do not blow out the candle. We hear your footsteps above.",
+            1 => "Thirteen bells rang at midnight. Only twelve were cast.",
+            2 => "The mirror remembers every voice that spoke in the dark.",
+            3 => "Static clears when the blood moon rises over the spire.",
+            _ => "We never left the tower. Keep tuning past the silence.",
+        },
+        .Emerald => match i {
+            0 => "Hydroponic ferns pulsing in phase with station daylight.",
+            1 => "Bioluminescent algae bloom doubled overnight in tank 3.",
+            2 => "Subsurface plume sample shows organic carbon signatures.",
+            3 => "Oxygen scrubbers green at 99.4%. Humidity balanced.",
+            _ => "Cryo-seed bank telemetry steady. All 4000 trays sealed.",
+        },
+        .Amber => match i {
+            0 => "Barometer falling fast. Swell 4m from the northwest.",
+            1 => "Foghorn synchronized with coastal beacon on 143 MHz.",
+            2 => "High-altitude weather balloon drifting east at 32 km.",
+            3 => "Skip propagation open across 3000 km tonight. Copy.",
+            _ => "Atomic tick verified. Midnight watch standing by.",
+        },
+        .Cobalt => match i {
+            0 => "Hydrogen 21cm line mapped across spiral arm quadrant 4.",
+            1 => "Gravitational lens arc brightening in northern zenith.",
+            2 => "Faint carrier from heliopause still locking after 48 yr.",
+            3 => "Cold molecular cloud shows strong methanol maser line.",
+            _ => "All 27 dishes phase-locked. Night sky crystal clear.",
+        },
+        .Ivory => match i {
+            0 => "Acoustic sweep complete. Room resonance clean at 440 Hz.",
+            1 => "Specimen catalog synced. Typography grid locked true.",
+            2 => "Pen plotter finished star chart plate 14 without drift.",
+            3 => "Ink density balanced across all eight tonal registers.",
+            _ => "Studio metronome steady. Daylight reading optimal.",
+        },
+        .Crimson => match i {
+            0 => "Corona flare cresting limb. Plasma stream heading out.",
+            1 => "Automated smelter at Trojan L4 reports full ore hopper.",
+            2 => "Millisecond pulsar PSR-144 steady to nine decimals.",
+            3 => "Deep-space link nominal across 4.2 AU dust cloud.",
+            _ => "Outer ring telemetry clear. No anomalous drift found.",
+        },
+    }
+}
+
+priv fn push_sig_log(mut sig: SignalState, text: str, highlight: bool) {
+    sig.logs.push(LogEntry { time_ms: sig.elapsed_ms, text: text.clone(), highlight })
+    if sig.logs.len() > SIG_MAX_LOGS {
+        let trimmed = Vec.with_capacity<LogEntry>(SIG_MAX_LOGS)
+        let start = sig.logs.len() - SIG_MAX_LOGS
+        for i in start..sig.logs.len() {
+            trimmed.push(LogEntry {
+                time_ms: sig.logs[i].time_ms,
+                text: sig.logs[i].text.clone(),
+                highlight: sig.logs[i].highlight,
+            })
+        }
+        sig.logs = move trimmed
+    }
+}
+
+pub fn SignalState.new(seed: u64) -> SignalState {
+    SignalState.start(0u64, seed, 1u64)
+}
+
+/// Starts a fresh deterministic Signal Hunter session with 5 well-spaced beacons across
+/// `140.60..147.40 MHz`. Positions the initial tuner tantalizingly close (`-0.30 MHz`,
+/// 3 taps of `→` or 1 `Space`) to Beacon #0 for immediate discovery.
+pub fn SignalState.start(now_ns: u64, seed: u64, hunt_seq: u64) -> SignalState {
+    let mixed = splitmix64(seed ^ hunt_seq.wrapping_mul(0xD1B5_4A32_D192_ED03u64) ^ 0x516A_1400_8899_AA55u64)
+    let eff_seed = if mixed == 0u64 { DEFAULT_FX_SEED } else { mixed }
+
+    // Five distinct bands so beacons never collide, snapped to exact 0.10 MHz steps.
+    let bases: [i64; 5] = [14120i64, 14260i64, 14410i64, 14560i64, 14690i64]
+    let az_bases: [i64; 5] = [28i64, 102i64, 174i64, 246i64, 314i64]
+    let beacons = Vec.with_capacity<RadioBeacon>(SIG_COUNT)
+    for i in 0..SIG_COUNT {
+        let h = splitmix64(eff_seed ^ (i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)))
+        let jitter_steps = ((h % 5u64).to_i64() - 2i64) * 10i64 // -0.20 .. +0.20 MHz
+        let freq = std.num.clamp<i64>(bases[i] + jitter_steps, FREQ_MIN + 40i64, FREQ_MAX - 40i64)
+        let az = (az_bases[i] + ((h >> 8u64) % 36u64).to_i64()) % 360i64
+        let rng = 34i64 + ((h >> 16u64) % 48u64).to_i64() // 34..81% radar radius
+        let has_rfi = i == 2u64 || i == 4u64
+        let rfi_off: i64 = if (h & 32u64) == 0u64 { 50i64 } else { -50i64 }
+        beacons.push(RadioBeacon {
+            id: i.to_u8(),
+            freq,
+            ideal_bw: if has_rfi { 1u8 } else { 2u8 },
+            az_deg: az,
+            range_pct: rng,
+            wave_kind: i.to_u8(),
+            has_rfi,
+            rfi_offset: rfi_off,
+            lock_ms: 0u64,
+            discovered: false,
+        })
+    }
+
+    // Start 0.30 MHz left of Beacon #0 so a vivid carrier peak is immediately visible beside the needle!
+    let start_freq = std.num.max<i64>(FREQ_MIN, beacons[0u64].freq - 30i64)
+    let sig = SignalState {
+        paused: false,
+        seed: eff_seed,
+        hunt_seq,
+        last_ns: now_ns,
+        elapsed_ms: 0u64,
+        tuner_freq: start_freq,
+        bw_idx: 2u8,
+        lock_flash_ms: 0u64,
+        all_logged: false,
+        last_seek_freq: -1i64,
+        beacons: move beacons,
+        logs: Vec.with_capacity<LogEntry>(SIG_MAX_LOGS),
+    }
+    push_sig_log(mut sig, "5 beacons on band", false)
+    push_sig_log(mut sig, "Peak @ ${format_mhz(start_freq + 30i64)} (→)", true)
+    sig
+}
+
+/// Counts discovered beacons (`0..5`).
+pub fn discovered_count(sig: SignalState) -> u64 {
+    let n = 0u64
+    for i in 0..sig.beacons.len() {
+        if sig.beacons[i].discovered { n += 1u64 }
+    }
+    n
+}
+
+/// Evaluates current receiver reception against all beacons.
+/// Returns `(nearest_idx, quality_0_to_100, signed_df_to_nearest, rfi_level_0_to_100)`.
+pub fn signal_reception(sig: SignalState) -> (u64, u64, i64, u64) {
+    if sig.beacons.len() == 0u64 { return (0u64, 0u64, 0i64, 0u64) }
+    let best_idx = 0u64
+    let best_abs = 999_999i64
+    let best_signed = 0i64
+    for i in 0..sig.beacons.len() {
+        let signed = sig.beacons[i].freq - sig.tuner_freq
+        let adf = if signed < 0i64 { -signed } else { signed }
+        if adf < best_abs {
+            best_abs = adf
+            best_signed = signed
+            best_idx = i
+        }
+    }
+
+    let b = sig.beacons[best_idx]
+    let bw_half = BW_HALF_STEPS[(sig.bw_idx % BW_COUNT).to_u64()]
+    let base: i64 = if best_abs == 0i64 {
+        100i64
+    } else if best_abs <= bw_half {
+        100i64 - (best_abs * 72i64) / bw_half
+    } else if best_abs <= bw_half * 2i64 {
+        28i64 - ((best_abs - bw_half) * 28i64) / bw_half
+    } else {
+        0i64
+    }
+
+    // Over-wide passband admits background noise; narrow passband cleanly rejects adjacent RFI.
+    let wide_pen: i64 = match sig.bw_idx {
+        0u8 => 0i64,
+        1u8 => 0i64,
+        2u8 => 4i64,
+        3u8 => 14i64,
+        _ => 28i64,
+    }
+    let rfi_pen: i64 = 0i64
+    if b.has_rfi {
+        let rfi_freq = b.freq + b.rfi_offset
+        let rfi_df = if sig.tuner_freq >= rfi_freq { sig.tuner_freq - rfi_freq } else { rfi_freq - sig.tuner_freq }
+        if rfi_df < bw_half {
+            rfi_pen = ((bw_half - rfi_df) * 34i64) / bw_half
+        }
+    }
+
+    let qual = if base <= 0i64 {
+        0i64
+    } else {
+        std.num.clamp<i64>(base - wide_pen - rfi_pen, 0i64, 100i64)
+    }
+    let rfi_total = std.num.clamp<i64>(wide_pen + rfi_pen, 0i64, 100i64)
+    (best_idx, qual.to_u64(), best_signed, rfi_total.to_u64())
+}
+
+/// Tunes receiver frequency by `delta_steps * FREQ_STEP` (`±0.10 MHz`), clamped to band limits.
+pub fn tune_frequency(mut sig: SignalState, delta_steps: i64) -> bool {
+    if sig.paused || delta_steps == 0i64 { return false }
+    let next = std.num.clamp<i64>(sig.tuner_freq + delta_steps * FREQ_STEP, FREQ_MIN, FREQ_MAX)
+    if next == sig.tuner_freq { return false }
+    sig.tuner_freq = next
+    sig.last_seek_freq = -1i64
+    true
+}
+
+/// Adjusts receiver bandwidth index (`+1` wider with `↑`, `-1` narrower with `↓`).
+pub fn adjust_bandwidth(mut sig: SignalState, delta: i64) -> bool {
+    if sig.paused || delta == 0i64 { return false }
+    let cur = sig.bw_idx.to_i64()
+    let next = std.num.clamp<i64>(cur + delta, 0i64, (BW_COUNT - 1u8).to_i64()).to_u8()
+    if next == sig.bw_idx { return false }
+    sig.bw_idx = next
+    true
+}
+
+/// Seeks the next undiscovered beacon peak (or cycles discovered beacons once all 5 are logged).
+/// Avoids flooding the log when pressing Space repeatedly on the same locked peak.
+pub fn seek_next_peak(mut sig: SignalState) -> bool {
+    if sig.paused || sig.beacons.len() == 0u64 { return false }
+    let n = sig.beacons.len()
+
+    // Prefer the next undiscovered beacon strictly above current frequency, wrapping around.
+    let target_idx: u64 = 999u64
+    let best_above = 999_999i64
+    let wrap_min = 999_999i64
+    let wrap_idx: u64 = 999u64
+    for i in 0..n {
+        let b = sig.beacons[i]
+        if b.discovered { continue }
+        if b.freq > sig.tuner_freq && b.freq < best_above {
+            best_above = b.freq
+            target_idx = i
+        }
+        if b.freq < wrap_min {
+            wrap_min = b.freq
+            wrap_idx = i
+        }
+    }
+    if target_idx == 999u64 {
+        target_idx = wrap_idx
+    }
+
+    // If all 5 beacons are already discovered, cycle through them so the user can revisit cleanly.
+    if target_idx == 999u64 {
+        let above_f = 999_999i64
+        let low_f = 999_999i64
+        let low_i = 0u64
+        for i in 0..n {
+            let f = sig.beacons[i].freq
+            if f > sig.tuner_freq && f < above_f {
+                above_f = f
+                target_idx = i
+            }
+            if f < low_f {
+                low_f = f
+                low_i = i
+            }
+        }
+        if target_idx == 999u64 { target_idx = low_i }
+    }
+
+    let tb = sig.beacons[target_idx]
+    let moved = tb.freq != sig.tuner_freq
+    sig.tuner_freq = tb.freq
+    if sig.bw_idx > tb.ideal_bw {
+        sig.bw_idx = tb.ideal_bw
+    }
+    if moved && sig.last_seek_freq != tb.freq {
+        sig.last_seek_freq = tb.freq
+        push_sig_log(mut sig, "Seek -> ${format_mhz(tb.freq)} MHz", false)
+    }
+    moved
+}
+
+/// Advances Signal Hunter simulation deterministically with sub-ms remainder preservation,
+/// pause & undersize freeze, repeat-render safety, and one-shot discovery logging.
+pub fn step_signal(mut sig: SignalState, palette: Palette, now_ns: u64, vw: u16, vh: u16) {
+    let too_small = vw < MIN_SIG_COLS || vh < MIN_SIG_ROWS
+    if now_ns <= sig.last_ns { return }
+    if sig.paused || too_small {
+        sig.last_ns = now_ns
+        return
+    }
+    let delta_ns = now_ns - sig.last_ns
+    let raw_ms = delta_ns / 1_000_000u64
+    if raw_ms == 0u64 { return }
+    let dt_ms = if raw_ms > SIG_MAX_DT_MS {
+        sig.last_ns = now_ns
+        SIG_MAX_DT_MS
+    } else {
+        sig.last_ns += raw_ms * 1_000_000u64
+        raw_ms
+    }
+
+    sig.elapsed_ms += dt_ms
+    if sig.lock_flash_ms > dt_ms { sig.lock_flash_ms -= dt_ms } else { sig.lock_flash_ms = 0u64 }
+
+    let (best_idx, qual, _, _) = signal_reception(sig)
+    if best_idx < sig.beacons.len() {
+        let b = sig.beacons[best_idx]
+        if !b.discovered {
+            if qual >= 65u64 {
+                let gain = (dt_ms * (qual - 45u64)) / 50u64
+                let nlock = std.num.min<u64>(SIG_LOCK_MS, b.lock_ms + std.num.max<u64>(1u64, gain))
+                if nlock >= SIG_LOCK_MS {
+                    sig.beacons[best_idx] = RadioBeacon { lock_ms: SIG_LOCK_MS, discovered: true, ..b }
+                    sig.lock_flash_ms = 900u64
+                    let count = discovered_count(sig)
+                    let call = station_callsign(palette, best_idx)
+                    push_sig_log(mut sig, "#${count} ${call} ${format_mhz(b.freq)}", true)
+                    if count == SIG_COUNT && !sig.all_logged {
+                        sig.all_logged = true
+                        push_sig_log(mut sig, "★ ALL 5 CATALOGED!", true)
+                    }
+                } else {
+                    sig.beacons[best_idx] = RadioBeacon { lock_ms: nlock, ..b }
+                }
+            } else if qual < 45u64 && b.lock_ms > 0u64 {
+                let dec = dt_ms / 3u64
+                let nlock = if b.lock_ms > dec { b.lock_ms - dec } else { 0u64 }
+                sig.beacons[best_idx] = RadioBeacon { lock_ms: nlock, ..b }
+            }
+        }
+    }
+}
+
+/// Gradually descrambles a transmission string according to `lock_pct` (`0..100`).
+/// Characters resolve steadily in deterministic order while unresolved slots shimmer over `anim_tick`.
+pub fn descramble_message(msg: str, beacon_id: u64, lock_pct: u64, anim_tick: u64) -> str {
+    if lock_pct >= 100u64 { return msg.clone() }
+    let bytes = std.bytes.of_str(msg)
+    let bv = bytes.view_of()
+    let n = bv.len()
+    let out = std.text.with_capacity(n * 2u64)
+    let glyphs: [str; 12] = ["░", "▒", "▓", "#", "%", "*", "+", "?", "~", "^", "≈", "·"]
+    for i in 0..n {
+        let b = bv[i]
+        if b == 32u8 {
+            out.push(" ")
+            continue
+        }
+        let h = splitmix64((beacon_id + 1u64).wrapping_mul(0x9E37_79B9u64) ^ i.wrapping_mul(0x517C_C1B7u64))
+        let thresh = (h % 95u64) + 5u64 // 5..99
+        if lock_pct >= thresh {
+            try { out.push_utf8(bv[i..(i + 1u64)])? } catch { std.Malformed { .. } => out.push("?") }
+        } else {
+            let gi = ((h >> 8u64) + anim_tick + i) % 12u64
+            out.push(glyphs[gi])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Instrument Renderers (Waterfall, Braille Oscilloscope, Circular Radar, Log)
+// ============================================================================
+
+priv const SIN_32: [i64; 32] = [
+    0i64, 195i64, 383i64, 556i64, 707i64, 831i64, 924i64, 981i64,
+    1000i64, 981i64, 924i64, 831i64, 707i64, 556i64, 383i64, 195i64,
+    0i64, -195i64, -383i64, -556i64, -707i64, -831i64, -924i64, -981i64,
+    -1000i64, -981i64, -924i64, -831i64, -707i64, -556i64, -383i64, -195i64,
+]
+
+priv fn sin32(phase: i64) -> i64 {
+    let idx = ((phase % 32i64) + 32i64) % 32i64
+    SIN_32[idx.to_u64()]
+}
+
+priv fn cos32(phase: i64) -> i64 {
+    sin32(phase + 8i64)
+}
+
+/// Appends Unicode Braille character `U+2800 + mask` directly as valid 3-byte UTF-8.
+priv fn push_braille(mut dst: str, mask: u8) {
+    let m = mask.to_u32()
+    let b0: u8 = 0xE2u8
+    let b1: u8 = (0xA0u32 | ((m >> 6u32) & 0x03u32)).to_u8()
+    let b2: u8 = (0x80u32 | (m & 0x3Fu32)).to_u8()
+    let arr: [u8; 3] = [b0, b1, b2]
+    try { dst.push_utf8(arr[0..3])? } catch { std.Malformed { .. } => dst.push(" ") }
+}
+
+/// Integer compass azimuth (`0..359`, `0 = North`, clockwise) from `(dx, dy)` where `+y` is South.
+priv fn compass_deg(dx: i64, dy: i64) -> i64 {
+    if dx == 0i64 && dy == 0i64 { return 0i64 }
+    let ax = if dx < 0i64 { -dx } else { dx }
+    let ay = if dy < 0i64 { -dy } else { dy }
+    // Fast accurate octant arctan approximation (`<= 1.5°` error)
+    let base_deg: i64 = if ax <= ay {
+        let r = (ax * 100i64) / std.num.max<i64>(1i64, ay)
+        (r * 45i64) / 100i64
+    } else {
+        let r = (ay * 100i64) / std.num.max<i64>(1i64, ax)
+        90i64 - (r * 45i64) / 100i64
+    }
+    if dx >= 0i64 && dy <= 0i64 {
+        base_deg
+    } else if dx >= 0i64 && dy > 0i64 {
+        180i64 - base_deg
+    } else if dx < 0i64 && dy > 0i64 {
+        180i64 + base_deg
+    } else {
+        (360i64 - base_deg) % 360i64
+    }
+}
+
+priv fn sig_tier_style(tier: u8, th: tui.Theme, sec: tui.InkPen, bg: ui.tokens.PackedColor, is_vamp: bool) -> tui.Style {
+    match tier {
+        6u8 => tui.Style { foreground: th.warn.foreground, background: bg, attributes: th.warn.attributes, bold: true },
+        5u8 => tui.Style { foreground: th.title.foreground, background: bg, attributes: th.title.attributes, bold: true },
+        4u8 => tui.Style { foreground: th.accent.foreground, background: bg, attributes: th.accent.attributes, bold: true },
+        3u8 => {
+            let pen = if is_vamp { th.ok } else { sec }
+            tui.Style { foreground: pen.foreground, background: bg, attributes: pen.attributes }
+        },
+        2u8 => tui.Style { foreground: th.quiet.foreground, background: bg, attributes: th.quiet.attributes },
+        1u8 => tui.Style { foreground: th.faint.foreground, background: bg, attributes: th.faint.attributes, dim: true },
+        _ => tui.Style { foreground: th.text.foreground, background: bg },
+    }
+}
+
+priv fn bar8(pct: u64) -> str {
+    let filled = std.num.min<u64>(8u64, (pct * 8u64 + 6u64) / 100u64)
+    let out = std.text.with_capacity(32u64)
+    for i in 0..8u64 {
+        out.push(if i < filled { "█" } else { "░" })
+    }
+    out
+}
+
+priv fn wf_heat_style(
+    heat: u8,
+    p: Palette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    bg: ui.tokens.PackedColor,
+    depth: std.sys.ColorDepth,
+    is_vamp: bool,
+) -> tui.Style {
+    match depth {
+        .Truecolor => {
+            let hex_col: u32 = match p {
+                .BloodRed => match heat {
+                    0u8 => 0x282226u32,
+                    1u8 => 0x47262Bu32,
+                    2u8 => 0x751A24u32,
+                    3u8 => 0xB81D2Bu32,
+                    4u8 => 0xF02E3Du32,
+                    5u8 => 0x9E999Eu32,
+                    6u8 => 0xFF6E5Cu32,
+                    _ => 0xF2C94Cu32,
+                },
+                .AuroraIce => match heat {
+                    0u8 => 0x132B3Au32,
+                    1u8 => 0x1D4F6Eu32,
+                    2u8 => 0x2282A6u32,
+                    3u8 => 0x30C5D2u32,
+                    4u8 => 0x6CF0C2u32,
+                    5u8 => 0x93C5FDu32,
+                    6u8 => 0xB8F8FFu32,
+                    _ => 0xF4FFFFu32,
+                },
+                .NeonDusk => match heat {
+                    0u8 => 0x2A1740u32,
+                    1u8 => 0x492670u32,
+                    2u8 => 0x7B35A8u32,
+                    3u8 => 0xC946CCu32,
+                    4u8 => 0xFF4FA3u32,
+                    5u8 => 0x5EEAD4u32,
+                    6u8 => 0xFFAD66u32,
+                    _ => 0xFFF0F8u32,
+                },
+                .Ivory => match heat {
+                    0u8 => 0xB8C0CCu32,
+                    1u8 => 0x7B8FA6u32,
+                    2u8 => 0x3B6E9Cu32,
+                    3u8 => 0x1F5E78u32,
+                    4u8 => 0xB83B28u32,
+                    5u8 => 0x1B7A58u32,
+                    6u8 => 0xD9581Au32,
+                    _ => 0x7A1212u32,
+                },
+                .Cobalt => match heat {
+                    0u8 => 0x1A2B4Cu32,
+                    1u8 => 0x26538Du32,
+                    2u8 => 0x1D8AC4u32,
+                    3u8 => 0x2CD4D9u32,
+                    4u8 => 0x6EF5B5u32,
+                    5u8 => 0x8CCBFFu32,
+                    6u8 => 0xFFD147u32,
+                    _ => 0xFFFFFFu32,
+                },
+                .Emerald => match heat {
+                    0u8 => 0x13302Bu32,
+                    1u8 => 0x1E5649u32,
+                    2u8 => 0x248763u32,
+                    3u8 => 0x35C47Cu32,
+                    4u8 => 0x8BF059u32,
+                    5u8 => 0x4ED8D8u32,
+                    6u8 => 0xE6FF66u32,
+                    _ => 0xF7FFE0u32,
+                },
+                .Amber => match heat {
+                    0u8 => 0x302624u32,
+                    1u8 => 0x5A3828u32,
+                    2u8 => 0x8F4E26u32,
+                    3u8 => 0xC97324u32,
+                    4u8 => 0xF5A623u32,
+                    5u8 => 0x82C89Au32,
+                    6u8 => 0xFFD966u32,
+                    _ => 0xFFF6D6u32,
+                },
+                .Crimson => match heat {
+                    0u8 => 0x26304Au32,
+                    1u8 => 0x395880u32,
+                    2u8 => 0x3B8EA5u32,
+                    3u8 => 0xE05A47u32,
+                    4u8 => 0xFF6E40u32,
+                    5u8 => 0x5FD39Eu32,
+                    6u8 => 0xFFBF3Fu32,
+                    _ => 0xFFF3C4u32,
+                },
+            }
+            tui.Style {
+                foreground: ui.tokens.PackedColor.hex(hex_col),
+                background: bg,
+                bold: heat >= 4u8,
+                dim: heat == 0u8,
+            }
+        },
+        .C256 => {
+            let idx: u8 = match p {
+                .BloodRed => match heat {
+                    0u8 => 237u8, 1u8 => 52u8, 2u8 => 88u8, 3u8 => 124u8,
+                    4u8 => 196u8, 5u8 => 247u8, 6u8 => 203u8, _ => 221u8,
+                },
+                .AuroraIce => match heat {
+                    0u8 => 23u8, 1u8 => 24u8, 2u8 => 31u8, 3u8 => 44u8,
+                    4u8 => 86u8, 5u8 => 117u8, 6u8 => 159u8, _ => 231u8,
+                },
+                .NeonDusk => match heat {
+                    0u8 => 53u8, 1u8 => 54u8, 2u8 => 91u8, 3u8 => 170u8,
+                    4u8 => 205u8, 5u8 => 86u8, 6u8 => 216u8, _ => 231u8,
+                },
+                .Ivory => match heat {
+                    0u8 => 250u8, 1u8 => 103u8, 2u8 => 67u8, 3u8 => 24u8,
+                    4u8 => 130u8, 5u8 => 29u8, 6u8 => 166u8, _ => 88u8,
+                },
+                _ => match heat {
+                    0u8 => 238u8, 1u8 => 24u8, 2u8 => 37u8, 3u8 => 73u8,
+                    4u8 => 209u8, 5u8 => 78u8, 6u8 => 220u8, _ => 231u8,
+                },
+            }
+            tui.Style {
+                foreground: ui.tokens.PackedColor.palette(idx),
+                background: bg,
+                bold: heat >= 4u8,
+                dim: heat == 0u8,
+            }
+        },
+        _ => {
+            let tier: u8 = match heat {
+                0u8 => 1u8,
+                1u8 | 2u8 => 2u8,
+                3u8 | 5u8 => 3u8,
+                4u8 => 4u8,
+                6u8 => 5u8,
+                _ => 6u8,
+            }
+            sig_tier_style(tier, th, sec, bg, is_vamp)
+        },
+    }
+}
+
+/// Renders the live scrolling spectrum waterfall with numeric MHz frequency scale,
+/// aligned tick marks, highlighted passband, and rich multi-tier spectral gradient.
+priv fn draw_waterfall(
+    sig: SignalState,
+    palette: Palette,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    depth: std.sys.ColorDepth,
+    is_vamp: bool,
+    w: u64,
+    h: u64,
+    mut v: tui.View<Msg>,
+) {
+    if w < 10u64 || h < 4u64 { return }
+    let wi = w.to_i64()
+    let max_x = std.num.max<i64>(1i64, wi - 1i64)
+    let tuner_col = std.num.clamp<i64>(((sig.tuner_freq - FREQ_MIN) * max_x) / FREQ_SPAN, 0i64, max_x)
+    let bw_half = BW_HALF_STEPS[(sig.bw_idx % BW_COUNT).to_u64()]
+    let bw_cols = std.num.max<i64>(1i64, (bw_half * max_x) / FREQ_SPAN)
+    let pb_lo = std.num.max<i64>(0i64, tuner_col - bw_cols)
+    let pb_hi = std.num.min<i64>(max_x, tuner_col + bw_cols)
+
+    // Precompute exact column positions for every 1 MHz tick from 140 to 148 MHz
+    let tick_cols: [i64; 9] = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    for k in 0..9u64 {
+        tick_cols[k] = (k.to_i64() * 100i64 * max_x) / FREQ_SPAN
+    }
+
+    // Row 0: Crisp numeric frequency scale (`140 142 144 146 148` compact, `140..148` wide)
+    let show_all_mhz = wi >= 60i64
+    let label_step: u64 = if show_all_mhz { 1u64 } else { 2u64 }
+    let lbl_chars = Vec.filled<u8>(w, 32u8) // ASCII space
+    for k in 0..9u64 {
+        if (k % label_step) == 0u64 {
+            let tc = tick_cols[k]
+            let start_x = if k == 0u64 {
+                0i64
+            } else if k == 8u64 {
+                std.num.max<i64>(0i64, wi - 3i64)
+            } else {
+                std.num.clamp<i64>(tc - 1i64, 0i64, std.num.max<i64>(0i64, wi - 3i64))
+            }
+            let sx = start_x.to_u64()
+            if sx + 2u64 < w {
+                lbl_chars[sx] = 49u8 // '1'
+                lbl_chars[sx + 1u64] = 52u8 // '4'
+                lbl_chars[sx + 2u64] = (48u64 + k).to_u8() // '0'..'8'
+            }
+        }
+    }
+    let scale_line = std.text.with_capacity(w)
+    try { scale_line.push_utf8(lbl_chars.view_of())? } catch { std.Malformed { .. } => () }
+    v.text(scale_line, width: .Fill, height: .fixed(1u16), foreground: th.quiet.foreground, background: th.sunken)
+
+    // Row 1: Aligned MHz tick ruler with highlighted receiver passband `[══▼══]`
+    v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+        let run = std.text.with_capacity(w * 3u64)
+        let cur_mode: u8 = 0u8
+        for x in 0..wi {
+            let is_major = false
+            let is_minor = false
+            for k in 0..9u64 {
+                if tick_cols[k] == x {
+                    if (k % label_step) == 0u64 { is_major = true } else { is_minor = true }
+                }
+            }
+            let mode: u8 = if x == tuner_col {
+                3u8
+            } else if x >= pb_lo && x <= pb_hi {
+                2u8
+            } else if is_major {
+                4u8
+            } else {
+                1u8
+            }
+            let ch: str = if x == tuner_col {
+                "▼"
+            } else if x == pb_lo {
+                "["
+            } else if x == pb_hi {
+                "]"
+            } else if x > pb_lo && x < pb_hi {
+                "═"
+            } else if is_major {
+                "┴"
+            } else if is_minor {
+                "╵"
+            } else {
+                "─"
+            }
+            if mode != cur_mode && run.len() > 0u64 {
+                let st = match cur_mode {
+                    3u8 => sig_tier_style(6u8, th, sec, th.raised, is_vamp),
+                    2u8 => sig_tier_style(4u8, th, sec, th.raised, is_vamp),
+                    4u8 => sig_tier_style(3u8, th, sec, th.sunken, is_vamp),
+                    _ => sig_tier_style(2u8, th, sec, th.sunken, is_vamp),
+                }
+                v.span(run, st)
+                run.clear()
+            }
+            cur_mode = mode
+            run.push(ch)
+        }
+        if run.len() > 0u64 {
+            let st = match cur_mode {
+                3u8 => sig_tier_style(6u8, th, sec, th.raised, is_vamp),
+                2u8 => sig_tier_style(4u8, th, sec, th.raised, is_vamp),
+                4u8 => sig_tier_style(3u8, th, sec, th.sunken, is_vamp),
+                _ => sig_tier_style(2u8, th, sec, th.sunken, is_vamp),
+            }
+            v.span(run, st)
+        }
+    }
+
+    // Rows 2..(h-1): Scrolling 2D spectrum waterfall (newest at top, scrolling downward)
+    let scroll_tick = sig.elapsed_ms / 150u64
+    let wf_rows = h - 2u64
+    let run = std.text.with_capacity(w * 3u64)
+
+    for r in 0..wf_rows {
+        let t_slice = scroll_tick + 10_000u64 - r
+        // Two drifting interference wisps wandering across the band over time
+        let drift1 = FREQ_MIN + 120i64 + ((t_slice.to_i64() * 11i64) % 560i64)
+        let drift2 = FREQ_MAX - 100i64 - ((t_slice.to_i64() * 7i64) % 600i64)
+
+        v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+            let cur_key: u8 = 255u8
+            run.clear()
+            for x in 0..wi {
+                let freq = FREQ_MIN + (x * FREQ_SPAN) / max_x
+                let nh = splitmix64(sig.seed ^ t_slice.wrapping_mul(0x9E37_79B9u64) ^ x.to_u64().wrapping_mul(0x517C_C1B7u64))
+                let power: i64 = (nh % 22u64).to_i64()
+                let is_beacon = false
+                let is_disc = false
+
+                // Drifting RFI wisps
+                let d1 = if freq >= drift1 { freq - drift1 } else { drift1 - freq }
+                if d1 < 22i64 { power += 24i64 - d1 }
+                let d2 = if freq >= drift2 { freq - drift2 } else { drift2 - freq }
+                if d2 < 18i64 { power += 18i64 - d2 }
+
+                // Vivid beacon carriers + modulated bursts
+                for bi in 0..sig.beacons.len() {
+                    let b = sig.beacons[bi]
+                    let shimmer = (sin32(t_slice.to_i64() + bi.to_i64() * 7i64) * 5i64) / 1000i64
+                    let bf = b.freq + shimmer
+                    let df = if freq >= bf { freq - bf } else { bf - freq }
+                    if df < 24i64 {
+                        let pulse = 74i64 + (sin32(t_slice.to_i64() * 2i64 + bi.to_i64() * 5i64) * 18i64) / 1000i64
+                        let contrib = pulse - (df * 3i64)
+                        if contrib > power {
+                            power = contrib
+                            is_beacon = true
+                            is_disc = b.discovered
+                        }
+                    }
+                    if b.has_rfi {
+                        let rf = b.freq + b.rfi_offset + ((nh % 7u64).to_i64() - 3i64)
+                        let rdf = if freq >= rf { freq - rf } else { rf - freq }
+                        if rdf < 16i64 {
+                            power += 28i64 - rdf
+                        }
+                    }
+                }
+
+                let in_pb = x >= pb_lo && x <= pb_hi
+                let (gl, heat): (str, u8) = if power >= 84i64 {
+                    (if is_beacon && !is_disc { "✦" } else { "█" }, if is_disc { 5u8 } else { 7u8 })
+                } else if power >= 70i64 {
+                    ("▓", if is_disc { 5u8 } else { 6u8 })
+                } else if power >= 54i64 {
+                    ("▓", if is_disc { 5u8 } else if is_beacon { 4u8 } else { 3u8 })
+                } else if power >= 38i64 {
+                    ("▒", if is_disc { 5u8 } else if is_beacon { 4u8 } else { 3u8 })
+                } else if power >= 24i64 {
+                    ("░", if in_pb { 3u8 } else { 2u8 })
+                } else if x == tuner_col {
+                    ("┆", 2u8)
+                } else if power >= 14i64 {
+                    ("·", 1u8)
+                } else {
+                    (" ", 0u8)
+                }
+
+                let key: u8 = heat | (if in_pb { 16u8 } else { 0u8 })
+                if key != cur_key && run.len() > 0u64 {
+                    let bg = if (cur_key & 16u8) != 0u8 { th.raised } else { th.sunken }
+                    v.span(run, wf_heat_style(cur_key & 15u8, palette, th, sec, bg, depth, is_vamp))
+                    run.clear()
+                }
+                cur_key = key
+                run.push(gl)
+            }
+            if run.len() > 0u64 {
+                let bg = if (cur_key & 16u8) != 0u8 { th.raised } else { th.sunken }
+                v.span(run, wf_heat_style(cur_key & 15u8, palette, th, sec, bg, depth, is_vamp))
+            }
+        }
+    }
+}
+
+/// Renders a fine continuous Braille sub-pixel oscilloscope (`2w × 4h` dots) over a faint graticule.
+priv fn draw_oscilloscope(
+    sig: SignalState,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    is_vamp: bool,
+    w: u64,
+    h: u64,
+    best_idx: u64,
+    qual: u64,
+    rfi: u64,
+    mut v: tui.View<Msg>,
+) {
+    if w < 8u64 || h < 2u64 { return }
+    let pw = (w * 2u64).to_i64()
+    let ph = (h * 4u64).to_i64()
+    let mid_y = ph / 2i64
+    let amp = std.num.max<i64>(2i64, (ph / 2i64) - 1i64)
+    let wave_kind = if best_idx < sig.beacons.len() { sig.beacons[best_idx].wave_kind } else { 0u8 }
+    let phase_t = (sig.elapsed_ms / 45u64).to_i64()
+    let noise_t = sig.elapsed_ms / 65u64
+
+    // Accumulate 2x4 Braille dot masks per cell
+    let masks = Vec.filled<u8>(w * h, 0u8)
+    let prev_y = mid_y
+    let qi = qual.to_i64()
+    let noise_amt = std.num.clamp<i64>(100i64 - qi + (rfi.to_i64() / 2i64), 0i64, 100i64)
+
+    for px in 0..pw {
+        let p = px + phase_t
+        let sig_val: i64 = match wave_kind {
+            0u8 => sin32(p * 2i64),
+            1u8 => (sin32(p * 2i64) * 65i64 + sin32(p * 5i64) * 35i64) / 100i64,
+            2u8 => sin32((p * 3i64) / 2i64 + (sin32(p / 2i64) / 220i64)),
+            3u8 => if ((p / 6i64) & 1i64) == 0i64 { sin32(p * 3i64) } else { sin32(p) / 4i64 },
+            _ => (sin32(p * 2i64) * (650i64 + (sin32(p / 2i64) * 350i64) / 1000i64)) / 1000i64,
+        }
+        let nh = splitmix64(sig.seed ^ noise_t.wrapping_mul(0xBF58_476Du64) ^ px.to_u64().wrapping_mul(0x94D0_49BBu64))
+        let n_val = ((nh % 2001u64).to_i64()) - 1000i64
+        let combined = (sig_val * qi + n_val * noise_amt) / 100i64
+        let y_pix = std.num.clamp<i64>(mid_y - (combined * amp) / 1000i64, 0i64, ph - 1i64)
+
+        let y_lo = if px == 0i64 { y_pix } else { std.num.min<i64>(prev_y, y_pix) }
+        let y_hi = if px == 0i64 { y_pix } else { std.num.max<i64>(prev_y, y_pix) }
+        prev_y = y_pix
+
+        let cx = (px / 2i64).to_u64()
+        let dx = px % 2i64
+        for yy in y_lo..=y_hi {
+            let cy = (yy / 4i64).to_u64()
+            let dy = yy % 4i64
+            let bit: u8 = if dx == 0i64 {
+                match dy { 0 => 0x01u8, 1 => 0x02u8, 2 => 0x04u8, _ => 0x40u8 }
+            } else {
+                match dy { 0 => 0x08u8, 1 => 0x10u8, 2 => 0x20u8, _ => 0x80u8 }
+            }
+            let idx = cy * w + cx
+            masks[idx] = masks[idx] | bit
+        }
+    }
+
+    let trace_tier: u8 = if qual >= 80u64 {
+        if is_vamp { 6u8 } else { 5u8 }
+    } else if qual >= 50u64 {
+        4u8
+    } else if qual >= 25u64 {
+        3u8
+    } else {
+        2u8
+    }
+    let trace_st = sig_tier_style(trace_tier, th, sec, th.sunken, is_vamp)
+    let grat_st = sig_tier_style(1u8, th, sec, th.sunken, is_vamp)
+    let mid_row = h / 2u64
+    let run = std.text.with_capacity(w * 3u64)
+
+    for cy in 0..h {
+        v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+            let cur_is_trace = false
+            let has_any = false
+            run.clear()
+            for cx in 0..w {
+                let m = masks[cy * w + cx]
+                let is_t = m != 0u8
+                if has_any && is_t != cur_is_trace && run.len() > 0u64 {
+                    v.span(run, if cur_is_trace { trace_st } else { grat_st })
+                    run.clear()
+                }
+                cur_is_trace = is_t
+                has_any = true
+                if is_t {
+                    push_braille(mut run, m)
+                } else if cy == mid_row && (cx % 8u64) == 0u64 {
+                    run.push("┼")
+                } else if cy == mid_row {
+                    run.push("─")
+                } else if (cx % 8u64) == 0u64 {
+                    run.push("·")
+                } else {
+                    run.push(" ")
+                }
+            }
+            if run.len() > 0u64 {
+                v.span(run, if cur_is_trace { trace_st } else { grat_st })
+            }
+        }
+    }
+}
+
+/// Renders an aspect-correct circular rotating azimuth radar with fading sweep, range rings,
+/// crosshairs, and linked beacon returns that pulse brightly whenever the sweep passes over them.
+priv fn draw_radar(
+    sig: SignalState,
+    th: tui.Theme,
+    sec: tui.InkPen,
+    is_vamp: bool,
+    w: u64,
+    h: u64,
+    best_idx: u64,
+    qual: u64,
+    mut v: tui.View<Msg>,
+) {
+    if w < 12u64 || h < 7u64 { return }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let cx = wi / 2i64
+    let cy = hi / 2i64
+    let rad_y = std.num.min<i64>((hi - 1i64) / 2i64, (wi - 3i64) / 4i64)
+    if rad_y < 3i64 { return }
+    // Aspect-correct normalized radius (`1` row ≈ `1.9` cols visually)
+    let r_norm = rad_y * 19i64
+    let rad_x = (r_norm + 5i64) / 10i64
+    let r_outer_hi = (r_norm + 10i64) * (r_norm + 10i64)
+    let r_outer_lo = (r_norm - 9i64) * (r_norm - 9i64)
+    let r_mid = (r_norm * 54i64) / 100i64
+    let r_mid_hi = (r_mid + 8i64) * (r_mid + 8i64)
+    let r_mid_lo = (r_mid - 8i64) * (r_mid - 8i64)
+
+    let sweep_deg = ((sig.elapsed_ms / 10u64) % 360u64).to_i64()
+
+    // Precompute beacon cell coordinates on the aspect-corrected disc
+    let bx_arr: [i64; 5] = [0i64, 0i64, 0i64, 0i64, 0i64]
+    let by_arr: [i64; 5] = [0i64, 0i64, 0i64, 0i64, 0i64]
+    for bi in 0..sig.beacons.len() {
+        let b = sig.beacons[bi]
+        let a32 = (b.az_deg * 32i64) / 360i64
+        let rr = (r_norm * b.range_pct) / 100i64
+        bx_arr[bi] = cx + (sin32(a32) * rr) / 10_000i64
+        by_arr[bi] = cy - (cos32(a32) * rr) / 19_000i64
+    }
+
+    let run = std.text.with_capacity(w * 3u64)
+    for y in 0..hi {
+        v.rich(width: .Fill, height: .fixed(1u16), background: th.sunken) { v =>
+            let cur_tier: u8 = 255u8
+            run.clear()
+            for x in 0..wi {
+                let dx = (x - cx) * 10i64
+                let dy = (y - cy) * 19i64
+                let d2 = dx * dx + dy * dy
+                let gl = " "
+                let tier: u8 = 1u8
+
+                // Exact single cardinal endpoints on the outer ring (never duplicate WW/EE)
+                let on_equator = y == cy
+                let in_disc = if on_equator {
+                    x >= cx - rad_x && x <= cx + rad_x
+                } else {
+                    d2 <= r_outer_hi
+                }
+                let on_outer_ring = if on_equator {
+                    x == cx - rad_x || x == cx + rad_x
+                } else {
+                    d2 >= r_outer_lo && d2 <= r_outer_hi
+                }
+
+                if in_disc {
+                    if on_outer_ring {
+                        // Outer compass ring with single N/E/S/W labels
+                        if x == cx && y == cy - rad_y { gl = "N"; tier = 5u8 }
+                        else if x == cx && y == cy + rad_y { gl = "S"; tier = 2u8 }
+                        else if on_equator && x == cx + rad_x { gl = "E"; tier = 2u8 }
+                        else if on_equator && x == cx - rad_x { gl = "W"; tier = 2u8 }
+                        else { gl = "∘"; tier = 2u8 }
+                    } else {
+                        // Interior: crosshairs, inner range ring, rotating sweep wedge
+                        let cdeg = compass_deg(dx, dy)
+                        let lag = (sweep_deg - cdeg + 360i64) % 360i64
+                        if x == cx && y == cy {
+                            gl = "┼"; tier = 3u8
+                        } else if lag <= 10i64 {
+                            gl = if lag <= 4i64 { "▓" } else { "▒" }
+                            tier = if lag <= 4i64 { 4u8 } else { 3u8 }
+                        } else if lag <= 30i64 {
+                            gl = "░"; tier = 3u8
+                        } else if lag <= 56i64 {
+                            gl = "·"; tier = 1u8
+                        } else if d2 >= r_mid_lo && d2 <= r_mid_hi {
+                            gl = "·"; tier = 1u8
+                        } else if x == cx {
+                            gl = "│"; tier = 1u8
+                        } else if y == cy {
+                            gl = "─"; tier = 1u8
+                        }
+                    }
+
+                    // Linked beacon returns (pulse brightly when swept; target active tuned contact)
+                    for bi in 0..sig.beacons.len() {
+                        let b = sig.beacons[bi]
+                        let bx = bx_arr[bi]
+                        let by = by_arr[bi]
+                        let is_tuned = bi == best_idx && qual >= 35u64
+                        if x == bx && y == by {
+                            let blag = (sweep_deg - b.az_deg + 360i64) % 360i64
+                            if blag < 42i64 {
+                                gl = "✦"
+                                tier = 6u8
+                            } else if is_tuned {
+                                gl = "◈"
+                                tier = if qual >= 75u64 { 6u8 } else { 5u8 }
+                            } else if b.discovered {
+                                gl = "◆"
+                                tier = 3u8
+                            } else {
+                                gl = "◎"
+                                tier = 4u8
+                            }
+                        } else if is_tuned && y == by && (x == bx - 1i64 || x == bx + 1i64) {
+                            gl = if x < bx { "[" } else { "]" }
+                            tier = 6u8
+                        }
+                    }
+                }
+
+                if tier != cur_tier && run.len() > 0u64 {
+                    v.span(run, sig_tier_style(cur_tier, th, sec, th.sunken, is_vamp))
+                    run.clear()
+                }
+                cur_tier = tier
+                run.push(gl)
+            }
+            if run.len() > 0u64 {
+                v.span(run, sig_tier_style(cur_tier, th, sec, th.sunken, is_vamp))
+            }
+        }
+    }
+}
+
+/// Renders the full-screen Signal Hunter radio telescope console into `v`.
+pub fn draw_signal_hunter(s: State, mut v: tui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let th = resolve_theme(s.palette, v.color_depth())
+    let sec = secondary_pen(s.palette, th)
+    let border = s.frame_style.to_border()
+    let is_vamp = s.palette is .BloodRed
+    let motif = s.palette.glyph()
+    let sig = s.signal
+
+    v.with_theme(th) { v =>
+        // Clean centered resize notice on undersized terminals
+        if vw < MIN_SIG_COLS || vh < MIN_SIG_ROWS {
+            v.col_keyed("root", width: .Fill, height: .Fill, justify: .Center, align: .Center, background: th.sunken, padding: .x(1)) { v =>
+                v.text("${motif} ${observatory_title(s.palette)}", foreground: th.accent.foreground, bold: true)
+                v.text("Need ${MIN_SIG_COLS}x${MIN_SIG_ROWS}+ (80x24 best)", foreground: th.title.foreground, bold: true)
+                v.text("Current: ${vw}x${vh}", foreground: th.quiet.foreground)
+                v.text("Esc gallery · q quit", foreground: th.text.foreground)
+            }
+            return
+        }
+
+        let (best_idx, qual, signed_df, rfi) = signal_reception(sig)
+        let disc = discovered_count(sig)
+        let b = sig.beacons[best_idx]
+        let lock_pct = (b.lock_ms * 100u64) / SIG_LOCK_MS
+        let all_done = disc == SIG_COUNT
+        let sweep_deg = (sig.elapsed_ms / 10u64) % 360u64
+        let sweep_str = if sweep_deg < 10u64 { "00${sweep_deg}°" } else if sweep_deg < 100u64 { "0${sweep_deg}°" } else { "${sweep_deg}°" }
+
+        let lock_badge: str = if sig.lock_flash_ms > 0u64 || (b.discovered && qual >= 55u64) {
+            "LOCKED ✦"
+        } else if qual >= 65u64 {
+            "LOCK ${lock_pct}%"
+        } else if qual >= 30u64 {
+            "TUNING"
+        } else {
+            "SCANNING"
+        }
+        let lock_pen = if sig.lock_flash_ms > 0u64 || (b.discovered && qual >= 55u64) {
+            th.ok
+        } else if qual >= 65u64 {
+            th.warn
+        } else if qual >= 30u64 {
+            th.accent
+        } else {
+            th.quiet
+        }
+
+        // Responsive instrument geometry (fills entire screen cleanly at 80x24 AND 120x40+, zero dead space)
+        let deck_h = vh - 2u16 // minus top HUD and bottom key bar
+        let right_w: u16 = if vw >= 110u16 { 44u16 } else if vw >= 94u16 { 36u16 } else { 30u16 }
+        let left_w = vw - right_w - 1u16
+        let scope_h: u16 = if deck_h >= 34u16 { 10u16 } else if deck_h >= 26u16 { 8u16 } else { 6u16 }
+        let dec_h: u16 = if deck_h >= 34u16 { 7u16 } else { 6u16 }
+        let wf_h = deck_h - scope_h - dec_h
+        let radar_h: u16 = if deck_h >= 34u16 { 21u16 } else if deck_h >= 26u16 { 15u16 } else { 13u16 }
+        let log_h = deck_h - radar_h
+
+        let wf_inner_w = if left_w > 2u16 { (left_w - 2u16).to_u64() } else { 10u64 }
+        let wf_inner_h = if wf_h > 3u16 { (wf_h - 3u16).to_u64() } else { 3u64 }
+        let sc_inner_h = if scope_h > 3u16 { (scope_h - 3u16).to_u64() } else { 2u64 }
+        let rad_inner_w = if right_w > 2u16 { (right_w - 2u16).to_u64() } else { 12u64 }
+        let rad_inner_h = if radar_h > 3u16 { (radar_h - 3u16).to_u64() } else { 7u64 }
+
+        // Clear, helpful tuning guidance
+        let guide: str = if b.discovered && qual >= 55u64 {
+            if all_done { "★ All 5 cataloged · r fresh hunt" } else { "✦ Logged · Space seeks next peak" }
+        } else if qual >= 65u64 {
+            if rfi >= 18u64 && sig.bw_idx > 1u8 { "Hold lock · ↓ narrower BW clears RFI" } else { "Carrier locked · decoding stream..." }
+        } else if signed_df < -5i64 && signed_df >= -140i64 {
+            "◀ Peak ${format_mhz(-signed_df)} MHz left (←)"
+        } else if signed_df > 5i64 && signed_df <= 140i64 {
+            "▶ Peak ${format_mhz(signed_df)} MHz right (→)"
+        } else if rfi >= 18u64 && sig.bw_idx > 1u8 {
+            "↓ Narrow BW to reject noise"
+        } else if all_done {
+            "★ All 5 logged · ←/→ revisit · r new"
+        } else {
+            "←/→ scan band · Space seeks next peak"
+        }
+
+        let hud_gap: u8 = if vw >= 100u16 { 2u8 } else { 1u8 }
+
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            // Row 0: Prominent live numeric tuner & lock console bar
+            v.row_keyed("sig_hud", width: .Fill, height: .fixed(1u16), gap: hud_gap, background: th.raised, padding: .x(1)) { v =>
+                v.text("${motif} ${observatory_title(s.palette)}", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                v.rich { v =>
+                    v.span("${format_mhz(sig.tuner_freq)}", pen_bold(th.warn))
+                    v.span(" MHz", pen_style(th.quiet))
+                }
+                v.rich { v =>
+                    v.span("BW ", pen_style(th.quiet))
+                    v.span(format_bw(sig.bw_idx), pen_bold(sec))
+                }
+                v.rich { v =>
+                    v.span("Found ", pen_style(th.quiet))
+                    v.span("${disc}/${SIG_COUNT}", pen_bold(if all_done { th.ok } else { th.accent }))
+                }
+                v.badge(lock_badge, pen_style(lock_pen, th.sunken, true))
+                if vw >= 106u16 {
+                    v.badge(s.palette.short_name(), pen_style(th.accent, th.selected, true))
+                }
+                v.spacer(.Fill, .fixed(1u16))
+                let run_lbl = if sig.paused { "PAUSED" } else { "LIVE" }
+                v.badge(run_lbl, pen_style(if sig.paused { th.warn } else { th.ok }, th.sunken, true))
+            }
+
+            // Main two-column instrument deck
+            v.row_keyed("sig_deck", width: .Fill, height: .Fill, gap: 1, background: th.base) { v =>
+                // LEFT: Waterfall + Braille Oscilloscope + Signal Decoder
+                v.col_keyed("sig_left", width: .fixed(left_w), height: .Fill, background: th.base) { v =>
+                    // 1. Live Scrolling Spectrum Waterfall
+                    v.col_keyed(
+                        "sig_waterfall",
+                        width: .Fill,
+                        height: .fixed(wf_h),
+                        background: th.sunken,
+                        border: border,
+                        border_color: if qual >= 65u64 { th.border_focus } else { th.border },
+                    ) { v =>
+                        v.row(width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1)) { v =>
+                            v.text("WATERFALL", foreground: th.title.foreground, bold: true)
+                            v.spacer(.Fill, .fixed(1u16))
+                            v.text("140..148 MHz", foreground: th.quiet.foreground)
+                        }
+                        draw_waterfall(sig, s.palette, th, sec, v.color_depth(), is_vamp, wf_inner_w, wf_inner_h, mut v)
+                    }
+
+                    // 2. Braille Sub-Pixel Oscilloscope
+                    v.col_keyed(
+                        "sig_scope",
+                        width: .Fill,
+                        height: .fixed(scope_h),
+                        background: th.sunken,
+                        border: border,
+                        border_color: if qual >= 65u64 { th.accent.foreground } else { th.border },
+                    ) { v =>
+                        v.row(width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1)) { v =>
+                            v.text("OSCILLOSCOPE", foreground: th.title.foreground, bold: true)
+                            v.spacer(.Fill, .fixed(1u16))
+                            v.rich(background: th.raised) { v =>
+                                v.span("SNR ", pen_style(th.quiet, th.raised))
+                                v.span("${qual}% ", pen_style(if qual >= 65u64 { th.warn } else { th.text }, th.raised, true))
+                                v.span(bar8(qual), pen_style(if qual >= 65u64 { th.ok } else { th.accent }, th.raised, true))
+                            }
+                        }
+                        draw_oscilloscope(sig, th, sec, is_vamp, wf_inner_w, sc_inner_h, best_idx, qual, rfi, mut v)
+                    }
+
+                    // 3. Signal Decoder & Descrambling Message Panel
+                    v.col_keyed(
+                        "sig_decoder",
+                        width: .Fill,
+                        height: .Fill,
+                        background: th.raised,
+                        border: border,
+                        border_color: if b.discovered && qual >= 55u64 { th.ok.foreground } else if qual >= 65u64 { th.border_focus } else { th.border },
+                        padding: .x(1),
+                    ) { v =>
+                        let active_sig = qual >= 35u64
+                        let call = if active_sig {
+                            "${station_callsign(s.palette, best_idx)} · ${format_mhz(b.freq)} MHz"
+                        } else {
+                            "DECODER · NO CARRIER"
+                        }
+                        let dec_stat = if b.discovered && qual >= 55u64 {
+                            "✦ DECODED"
+                        } else if active_sig {
+                            "LOCK ${bar8(lock_pct)} ${lock_pct}%"
+                        } else {
+                            "IDLE"
+                        }
+                        card_header(mut v, th, call, dec_stat, active_sig)
+                        v.text(guide, foreground: if qual >= 65u64 { th.warn.foreground } else { th.quiet.foreground })
+                        if dec_h >= 7u16 {
+                            let mod_lbl: str = match b.wave_kind {
+                                0u8 => "PULSAR-SIN",
+                                1u8 => "DUAL-HARM",
+                                2u8 => "FM-CHIRP",
+                                3u8 => "BURST-KEY",
+                                _ => "TREMOLO",
+                            }
+                            let az_s = if b.az_deg < 10i64 { "00${b.az_deg}°" } else if b.az_deg < 100i64 { "0${b.az_deg}°" } else { "${b.az_deg}°" }
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("AZ ", pen_style(th.quiet, th.raised))
+                                v.span("${az_s}  ", pen_style(sec, th.raised, true))
+                                v.span("RNG ", pen_style(th.quiet, th.raised))
+                                v.span("${b.range_pct}%  ", pen_style(th.text, th.raised))
+                                v.span("MOD ", pen_style(th.quiet, th.raised))
+                                v.span("${mod_lbl}  ", pen_style(th.accent, th.raised))
+                                v.span("RFI ", pen_style(th.quiet, th.raised))
+                                v.span("${rfi}%", pen_style(if rfi >= 18u64 { th.warn } else { th.ok }, th.raised, rfi >= 18u64))
+                            }
+                        }
+
+                        let raw_msg = station_transmission(s.palette, best_idx)
+                        let eff_pct = if b.discovered && qual >= 55u64 {
+                            100u64
+                        } else if active_sig {
+                            std.num.max<u64>(lock_pct, qual / 3u64)
+                        } else {
+                            0u64
+                        }
+                        let anim_t = sig.elapsed_ms / 130u64
+                        let shown = if active_sig {
+                            descramble_message(raw_msg, best_idx, eff_pct, anim_t)
+                        } else {
+                            descramble_message("Tune toward a carrier peak on the waterfall...", 99u64, 0u64, anim_t)
+                        }
+                        v.text(
+                            shown,
+                            wrap: true,
+                            foreground: if eff_pct >= 100u64 { th.title.foreground } else if active_sig { th.text.foreground } else { th.quiet.foreground },
+                            bold: eff_pct >= 100u64,
+                        )
+                    }
+                }
+
+                // RIGHT: Circular Azimuth Radar + Timestamped Rolling Intercept Log
+                v.col_keyed("sig_right", width: .fixed(right_w), height: .Fill, background: th.base) { v =>
+                    // 4. Circular Rotating Azimuth Radar
+                    v.col_keyed(
+                        "sig_radar",
+                        width: .Fill,
+                        height: .fixed(radar_h),
+                        background: th.sunken,
+                        border: border,
+                        border_color: th.border,
+                    ) { v =>
+                        v.row(width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1)) { v =>
+                            v.text("AZIMUTH RADAR", foreground: th.title.foreground, bold: true)
+                            v.spacer(.Fill, .fixed(1u16))
+                            v.text("SWP ${sweep_str}", foreground: sec.foreground, bold: true)
+                        }
+                        draw_radar(sig, th, sec, is_vamp, rad_inner_w, rad_inner_h, best_idx, qual, mut v)
+                    }
+
+                    // 5. Rolling Timestamped Intercept Log (+ Station Catalog on tall screens)
+                    v.col_keyed(
+                        "sig_log",
+                        width: .Fill,
+                        height: .Fill,
+                        background: th.raised,
+                        border: border,
+                        border_color: if all_done { th.ok.foreground } else { th.border },
+                        padding: .x(1),
+                    ) { v =>
+                        card_header(mut v, th, "INTERCEPT LOG", "${disc}/${SIG_COUNT}", all_done)
+                        let body_rows = if log_h > 3u16 { (log_h - 3u16).to_u64() } else { 3u64 }
+                        let show_catalog = body_rows >= 11u64
+                        let log_rows = if show_catalog { body_rows - 6u64 } else { body_rows }
+                        let total_logs = sig.logs.len()
+                        let shown_logs = std.num.min<u64>(log_rows, total_logs)
+                        for k in 0..shown_logs {
+                            let li = total_logs - 1u64 - k
+                            let entry = sig.logs[li]
+                            v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                v.span("${format_sig_time(entry.time_ms)} ", pen_style(th.quiet, th.raised))
+                                v.span(entry.text, pen_style(if entry.highlight { th.warn } else { th.text }, th.raised, entry.highlight))
+                            }
+                        }
+                        if show_catalog {
+                            v.divider(foreground: th.border, border: .Single)
+                            for bi in 0..sig.beacons.len() {
+                                let cb = sig.beacons[bi]
+                                let mark = if cb.discovered { "●" } else { "○" }
+                                let cname = if cb.discovered { station_callsign(s.palette, bi) } else { "UNKNOWN" }
+                                let cfreq = if cb.discovered { "${format_mhz(cb.freq)} MHz" } else { "???.?? MHz" }
+                                v.rich(width: .Fill, height: .fixed(1u16), background: th.raised) { v =>
+                                    v.span("${mark} ", pen_style(if cb.discovered { th.ok } else { th.quiet }, th.raised, cb.discovered))
+                                    v.span("${cname} ", pen_style(if cb.discovered { th.title } else { th.quiet }, th.raised, cb.discovered))
+                                    v.span(cfreq, pen_style(th.quiet, th.raised))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom concise controls footer (zero ellipses at 80x24 and 120x40)
+            if vw >= 104u16 {
+                let hints: Vec<tui.kit.KeyHint> = [
+                    tui.kit.KeyHint { key: "←/→", label: "tune freq" },
+                    tui.kit.KeyHint { key: "↑/↓", label: "bandwidth" },
+                    tui.kit.KeyHint { key: "Space", label: "seek next" },
+                    tui.kit.KeyHint { key: "p", label: "play/pause" },
+                    tui.kit.KeyHint { key: "t", label: "theme" },
+                    tui.kit.KeyHint { key: "r", label: "fresh hunt" },
+                    tui.kit.KeyHint { key: "Esc", label: "gallery" },
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ]
+                tui.kit.key_hints(mut v, "sig_hints", hints)
+            } else {
+                v.row_keyed("sig_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
+                    hint_pair(mut v, th, "←/→", "tune")
+                    hint_pair(mut v, th, "↑/↓", "bw")
+                    hint_pair(mut v, th, "Space", "seek")
+                    hint_pair(mut v, th, "p", "play/pause")
+                    hint_pair(mut v, th, "t", "theme")
+                    hint_pair(mut v, th, "r", "fresh")
+                    hint_pair(mut v, th, "Esc", "back")
+                    hint_pair(mut v, th, "q", "quit")
+                }
+            }
+        }
+    }
+}
