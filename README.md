@@ -1,3 +1,5 @@
+![Animated Blood TUI demo with border styles, progress bars, a spinner and a live chart](blood-tui-demo.gif)
+
 # Blood Widget Gallery
 
 A small, interactive terminal widget gallery written in Blood (`0.0.28`) using the bundled `tui` and `terminal` packages. Designed to read cleanly at `80×24` and expand its procedural Effects Lab across columns and rows on larger terminals (`104×30`, `120×40+`).
