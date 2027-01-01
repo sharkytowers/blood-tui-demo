@@ -88,7 +88,7 @@ priv fn focus_hint_line(target: FocusTarget, dropdown_open: bool) -> (str, str) 
     }
 }
 
-/// Renders Shard Run, Signal Hunter, 3D Graphics Lab, or the 80x24+ interactive Blood Widget Gallery.
+/// Renders Shard Run, Signal Hunter, 3D Graphics Lab, Live System Monitor, or the Gallery.
 pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
     if s.mode is .ShardRun {
         draw_shard_run(s, mut v)
@@ -100,6 +100,10 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
     }
     if s.mode is .GraphicsLab {
         draw_graphics_lab(s, mut v)
+        return
+    }
+    if s.mode is .SystemMonitor {
+        draw_system_monitor(s, mut v)
         return
     }
     let vw = v.width()
@@ -138,14 +142,16 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                 "${s.palette.short_name()} · ${s.frame_style.name()} · ${s.tempo.label()} · ${run_tag}",
             )
 
-            // Row 1: Decorative stage ribbon with clickable Shard Run, Signal Hunter & 3D Lab launchers
+            // Row 1: Decorative stage ribbon with clickable demo launchers (fits Blood Red at 80x24)
             v.row_keyed("ribbon", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { v =>
-                if vw >= 112u16 {
+                if vw >= 132u16 {
                     v.badge("BLOOD 0.0.28", pen_style(th.accent, th.selected, true))
                 }
-                let pal_pen = if is_vamp { th.title } else { sec }
-                let pal_lbl = if vw >= 112u16 { "${motif} ${s.palette.name()}" } else { "${motif} ${s.palette.short_name()}" }
-                v.badge(pal_lbl, pen_style(pal_pen, th.raised, true))
+                if vw >= 102u16 {
+                    let pal_pen = if is_vamp { th.title } else { sec }
+                    let pal_lbl = if vw >= 132u16 { "${motif} ${s.palette.name()}" } else { "${motif} ${s.palette.short_name()}" }
+                    v.badge(pal_lbl, pen_style(pal_pen, th.raised, true))
+                }
                 if is_vamp {
                     draw_bat_emblem(mut v, th, th.sunken)
                 }
@@ -160,11 +166,16 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                 }
                 v.row_keyed("launch_lab", height: .fixed(1), background: th.raised) { v =>
                     v.on_click(Msg.LabEnter)
-                    let lab_lbl = if vw >= 96u16 { "◈ 3 3D Lab" } else { "3 3D Lab" }
+                    let lab_lbl = if vw >= 102u16 { "◈ 3 3D Lab" } else { "3 3D Lab" }
                     v.badge(lab_lbl, pen_style(th.warn, th.raised, true))
                 }
+                v.row_keyed("launch_monitor", height: .fixed(1), background: th.raised) { v =>
+                    v.on_click(Msg.MonitorEnter)
+                    let mon_lbl = if vw >= 102u16 { "▤ m Monitor" } else { "m Monitor" }
+                    v.badge(mon_lbl, pen_style(th.ok, th.raised, true))
+                }
                 v.spacer(.Fill, .fixed(1))
-                let clk = if vw >= 104u16 { "tick ${pad2(frame % 100u64)}  ${format_clock(vms)}" } else { "${format_clock(vms)}" }
+                let clk = if vw >= 118u16 { "tick ${pad2(frame % 100u64)}  ${format_clock(vms)}" } else { "${format_clock(vms)}" }
                 v.text(clk, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
             }
 
@@ -225,6 +236,7 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                     tui.kit.KeyHint { key: "g", label: "game" },
                     tui.kit.KeyHint { key: "f", label: "signal" },
                     tui.kit.KeyHint { key: "3", label: "3D" },
+                    tui.kit.KeyHint { key: "m", label: "mon" },
                     tui.kit.KeyHint { key: "s", label: "speed" },
                     tui.kit.KeyHint { key: "r", label: "reset" },
                     tui.kit.KeyHint { key: "q", label: "quit" },

@@ -31,6 +31,10 @@ pub fn main() -> u8 {
                     step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
                 } else if s.mode is .GraphicsLab {
                     step_lab(mut s.lab, v.now(), v.cols, v.rows)
+                } else if s.mode is .SystemMonitor {
+                    s.monitor.last_visible_rows = monitor_visible_rows(v.cols, v.rows)
+                    clamp_monitor_selection(mut s.monitor)
+                    sample_monitor_if_due(mut s.monitor, v.now(), v.cols, v.rows)
                 } else {
                     s.focus_target = classify_focus(v.focused)
                 }

@@ -11,6 +11,9 @@ priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
             step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
         } else if s.mode is .GraphicsLab {
             step_lab(mut s.lab, v.now(), v.cols, v.rows)
+        } else if s.mode is .SystemMonitor {
+            s.monitor.last_visible_rows = monitor_visible_rows(v.cols, v.rows)
+            clamp_monitor_selection(mut s.monitor)
         } else {
             s.focus_target = classify_focus(v.focused)
         }
@@ -2019,5 +2022,335 @@ test "3d graphics lab themes, mono fallback, 120x40 scaling, undersized freeze/r
     assert s.mode == AppMode.Gallery && s.palette == Palette.BloodRed
     assert app.contains("BLOOD COVEN GALLERY")
     let _ = send_key(mut app, mut s, '3')
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+priv fn make_fixture_snapshot(tick: u64, with_swap: bool) -> HostSnapshot {
+    let cores: Vec<CpuCounter> = []
+    for i in 0..24u64 {
+        let base_b = 1000u64 + i * 20u64
+        let base_t = 10_000u64 + i * 100u64
+        // Distinct per-core utilization: core 0 = 25%, core 12 = 50%, core 23 = 75%
+        let add_b = if i == 23u64 { 75u64 } else if i >= 12u64 { 50u64 } else { 25u64 }
+        cores.push(CpuCounter { busy: base_b + tick * add_b, total: base_t + tick * 100u64 })
+    }
+    let cpu = CpuSnapshot {
+        valid: true,
+        agg: CpuCounter { busy: 50_000u64 + tick * 380u64, total: 200_000u64 + tick * 1000u64 },
+        cores: move cores,
+    }
+    let mem = MemSnapshot {
+        valid: true,
+        mem_total_kb: 65_818_872u64,
+        mem_used_kb: 13_163_774u64 + tick * 102_400u64,
+        mem_avail_used: true,
+        buffers_kb: 230_512u64,
+        cached_kb: 10_972_996u64,
+        swap_total_kb: if with_swap { 7_842_812u64 } else { 0u64 },
+        swap_used_kb: if with_swap { 524_288u64 } else { 0u64 },
+    }
+    let disk = DiskSnapshot {
+        valid: true,
+        read_sectors: 100_000u64 + tick * 2048u64,  // 1 MiB/s
+        write_sectors: 50_000u64 + tick * 1024u64,  // 512 KiB/s
+        device_count: 1u64,
+        primary_name: "sda",
+    }
+    let net = NetSnapshot {
+        valid: true,
+        rx_bytes: 1_000_000u64 + tick * 524_288u64, // 512 KiB/s
+        tx_bytes: 2_000_000u64 + tick * 262_144u64, // 256 KiB/s
+        iface_count: 2u64,
+        excluded_virt: true,
+        primary_name: "enp11s0",
+    }
+    let procs: Vec<RawProc> = [
+        RawProc { pid: 101u64, comm: "alpha-worker", state_ch: 82u8, cpu_ticks: 500u64 + tick * 42u64, starttime: 100u64, rss_kb: 204_800u64 },
+        RawProc { pid: 202u64, comm: "zeta-db", state_ch: 83u8, cpu_ticks: 900u64 + tick * 15u64, starttime: 110u64, rss_kb: 1_048_576u64 },
+        RawProc { pid: 42u64, comm: "beta (io)", state_ch: 83u8, cpu_ticks: 100u64 + tick * 85u64, starttime: 120u64, rss_kb: 65_536u64 },
+        RawProc { pid: 999u64, comm: "gamma", state_ch: 83u8, cpu_ticks: 50u64 + tick * 5u64, starttime: 130u64, rss_kb: 512_000u64 },
+        RawProc { pid: 303u64, comm: "delta", state_ch: 83u8, cpu_ticks: 20u64 + tick * 2u64, starttime: 140u64, rss_kb: 32_768u64 },
+        RawProc { pid: 404u64, comm: "epsilon", state_ch: 83u8, cpu_ticks: 10u64 + tick * 1u64, starttime: 150u64, rss_kb: 16_384u64 },
+        RawProc { pid: 505u64, comm: "omega", state_ch: 83u8, cpu_ticks: 8u64 + tick * 1u64, starttime: 160u64, rss_kb: 8_192u64 },
+        RawProc { pid: 606u64, comm: "sigma", state_ch: 83u8, cpu_ticks: 6u64 + tick * 0u64, starttime: 170u64, rss_kb: 4_096u64 },
+        RawProc { pid: 707u64, comm: "theta", state_ch: 83u8, cpu_ticks: 4u64 + tick * 0u64, starttime: 180u64, rss_kb: 2_048u64 },
+        RawProc { pid: 808u64, comm: "kappa", state_ch: 83u8, cpu_ticks: 2u64 + tick * 0u64, starttime: 190u64, rss_kb: 1_024u64 },
+    ]
+    HostSnapshot {
+        supported: true,
+        cpu: move cpu,
+        mem,
+        disk: move disk,
+        net: move net,
+        procs: move procs,
+        procs_readable: true,
+    }
+}
+
+test "monitor parsers: /proc/stat, meminfo, disk dedup, net filter, tricky comm, PID reuse, and rates" {
+    // 1. /proc/stat parsing (guest not double-counted) & counter wrap safety
+    let stat_a = "cpu  1000 100 400 8500 0 0 0 0 500 0\ncpu0 500 0 200 4300 0 0 0 0 200 0\ncpu1 500 100 200 4200 0 0 0 0 300 0\nintr 12345\n"
+    let stat_b = "cpu  1300 100 500 9100 0 0 0 0 600 0\ncpu0 650 0 250 4600 0 0 0 0 250 0\ncpu1 650 100 250 4500 0 0 0 0 350 0\n"
+    let ca = parse_proc_stat(std.bytes.of_str(stat_a).view_of())
+    let cb = parse_proc_stat(std.bytes.of_str(stat_b).view_of())
+    assert ca.valid && cb.valid && ca.cores.len() == 2u64 && cb.cores.len() == 2u64
+    // Aggregate: d_busy = 400, d_total = 1000 -> 40.0% (400 tenths)
+    assert cpu_delta_pct_x10(ca.agg, cb.agg) == 400u64
+    // Counter reset/wrap returns 0 cleanly
+    assert cpu_delta_pct_x10(cb.agg, ca.agg) == 0u64
+
+    // 2. /proc/meminfo with MemAvailable AND no-swap case
+    let mem_avail_txt = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:   12000000 kB\nBuffers:          500000 kB\nCached:          4000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+    let ma = parse_proc_meminfo(std.bytes.of_str(mem_avail_txt).view_of())
+    assert ma.valid && ma.mem_avail_used
+    assert ma.mem_total_kb == 16_000_000u64 && ma.mem_used_kb == 4_000_000u64
+    assert ma.swap_total_kb == 0u64 && ma.swap_used_kb == 0u64
+
+    // Fallback when MemAvailable is absent
+    let mem_old_txt = "MemTotal:       10000000 kB\nMemFree:         3000000 kB\nBuffers:         1000000 kB\nCached:          2000000 kB\nSwapTotal:       4000000 kB\nSwapFree:        3000000 kB\n"
+    let mo = parse_proc_meminfo(std.bytes.of_str(mem_old_txt).view_of())
+    assert mo.valid && !mo.mem_avail_used
+    assert mo.mem_used_kb == 4_000_000u64 && mo.swap_used_kb == 1_000_000u64
+
+    // 3. /proc/diskstats deduplicates partitions (sda vs sda1/2/3, nvme0n1 vs nvme0n1p1, excludes loop0)
+    let disk_txt = "   8       0 sda 10 0 1000 5 20 0 2000 8 0 0 0\n   8       1 sda1 4 0 400 2 5 0 500 2 0 0 0\n   8       2 sda2 6 0 600 3 15 0 1500 6 0 0 0\n 259       0 nvme0n1 1 0 300 1 2 0 400 1 0 0 0\n 259       1 nvme0n1p1 1 0 300 1 2 0 400 1 0 0 0\n   7       0 loop0 5 0 9999 0 0 0 9999 0 0 0 0\n"
+    let empty_blk: Vec<str> = []
+    let ds_auto = parse_proc_diskstats(std.bytes.of_str(disk_txt).view_of(), empty_blk.view_of())
+    assert ds_auto.valid && ds_auto.device_count == 2u64
+    assert ds_auto.read_sectors == 1300u64 && ds_auto.write_sectors == 2400u64
+    let sys_blk: Vec<str> = ["sda", "loop0"]
+    let ds_sys = parse_proc_diskstats(std.bytes.of_str(disk_txt).view_of(), sys_blk.view_of())
+    assert ds_sys.valid && ds_sys.device_count == 1u64
+    assert ds_sys.read_sectors == 1000u64 && ds_sys.write_sectors == 2000u64
+
+    // 4. /proc/net/dev excludes lo & virtual container bridges/veths, handles colon flush to digits
+    let net_txt = "Inter-|   Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 999999 100 0 0 0 0 0 0 999999 100 0 0 0 0 0 0\nenp11s0:10000 10 0 0 0 0 0 0 25000 20 0 0 0 0 0 0\n br-abc: 8888 5 0 0 0 0 0 0 7777 5 0 0 0 0 0 0\nveth123: 8888 5 0 0 0 0 0 0 7777 5 0 0 0 0 0 0\n"
+    let ns = parse_proc_net_dev(std.bytes.of_str(net_txt).view_of())
+    assert ns.valid && ns.iface_count == 1u64 && ns.excluded_virt
+    assert ns.rx_bytes == 10_000u64 && ns.tx_bytes == 25_000u64
+
+    // 5. Tricky /proc/<pid>/stat names (spaces, nested parens, control bytes) & PID reuse guard
+    let tricky_stat = "4242 (Web Content (1)\x07\t) R 1 2 3 0 -1 4194304 0 0 0 0 120 30 0 0 20 0 1 0 77777 1000000 250 0\n"
+    let .Some(rp) = parse_proc_pid_stat(std.bytes.of_str(tricky_stat).view_of()) else { assert false; return }
+    assert rp.pid == 4242u64
+    assert rp.comm == "Web Content (1)? "
+    assert rp.state_ch == 82u8 // 'R'
+    assert rp.cpu_ticks == 150u64
+    assert rp.starttime == 77777u64
+    assert rp.rss_kb == 1000u64 // 250 pages * 4 KiB
+    // Truncated / malformed stat returns None cleanly
+    assert parse_proc_pid_stat(std.bytes.of_str("99 (exiting)").view_of()) is .None
+
+    // PID reuse: different starttime returns 0; matching starttime computes exact rate; wrap returns 0
+    let prev_p: Vec<PrevProcTick> = [PrevProcTick { pid: 4242u64, starttime: 77777u64, cpu_ticks: 100u64 }]
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 77777u64, 150u64, 1_000_000_000u64, 24u64) == 500u64 // 50.0%
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 99999u64, 150u64, 1_000_000_000u64, 24u64) == 0u64   // PID reused!
+    assert lookup_proc_cpu_x10(prev_p.view_of(), 4242u64, 77777u64, 80u64, 1_000_000_000u64, 24u64) == 0u64    // counter reset!
+
+    // Rate math & sampling cadence guard (no double-sampling within < 1s or at same timestamp)
+    assert rate_bytes_per_sec(1000u64, 3048u64, 512u64, 1_000_000_000u64) == 1_048_576u64 // 1 MiB/s
+    assert rate_bytes_per_sec(3048u64, 1000u64, 512u64, 1_000_000_000u64) == 0u64         // wrap
+    let m = MonitorState.start()
+    assert should_sample_monitor(m, 1_000_000_000u64, 80u16, 24u16)
+    apply_monitor_snapshot(mut m, make_fixture_snapshot(0u64, true), 1_000_000_000u64)
+    assert !m.cpu_rates_ready && !m.disk_rates_ready && !m.net_rates_ready && !m.proc_rates_ready
+    assert !should_sample_monitor(m, 1_000_000_000u64, 80u16, 24u16) // identical timestamp
+    assert !should_sample_monitor(m, 1_500_000_000u64, 80u16, 24u16) // < 1.0s
+    assert should_sample_monitor(m, 2_000_000_000u64, 80u16, 24u16)  // >= 1.0s
+    apply_monitor_snapshot(mut m, make_fixture_snapshot(1u64, true), 2_000_000_000u64)
+    assert m.cpu_rates_ready && m.disk_rates_ready && m.net_rates_ready && m.proc_rates_ready
+    assert m.cpu_agg_x10 == 380u64
+    assert m.disk_read_bps == 1_048_576u64 && m.disk_write_bps == 524_288u64
+    assert m.net_rx_bps == 524_288u64 && m.net_tx_bps == 262_144u64
+
+    // Partial snapshot test: missing /proc/stat must NOT block disk/net/process rates,
+    // and when /proc/stat recovers it re-warms cleanly from a fresh baseline (no stale spike!)
+    let mp = MonitorState.start()
+    let p0 = make_fixture_snapshot(0u64, true)
+    p0.cpu = CpuSnapshot {}
+    apply_monitor_snapshot(mut mp, move p0, 1_000_000_000u64)
+    let p1 = make_fixture_snapshot(1u64, true)
+    p1.cpu = CpuSnapshot {}
+    apply_monitor_snapshot(mut mp, move p1, 2_000_000_000u64)
+    assert !mp.cpu_valid && !mp.cpu_rates_ready
+    assert mp.disk_rates_ready && mp.disk_read_bps == 1_048_576u64
+    assert mp.net_rates_ready && mp.net_rx_bps == 524_288u64
+    assert mp.proc_rates_ready && mp.procs[0u64].cpu_x10 == 850u64
+    // Now /proc/stat returns at t=3s -> first valid CPU read sets baseline without spurious rate; t=4s computes real CPU%
+    apply_monitor_snapshot(mut mp, make_fixture_snapshot(2u64, true), 3_000_000_000u64)
+    assert mp.cpu_valid && !mp.cpu_rates_ready
+    apply_monitor_snapshot(mut mp, make_fixture_snapshot(3u64, true), 4_000_000_000u64)
+    assert mp.cpu_rates_ready && mp.cpu_agg_x10 == 380u64
+}
+
+test "live system monitor UI: ribbon click, 24 cores, sorting, scroll, pause, missing data, themes, sizes" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All 4 gallery launchers fit at 80x24 even in Blood Red with bat emblem and zero ellipses
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // 'm' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'm')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters Live System Monitor
+    let .Some(m_rect) = app.rt.node_rect(id_launch_monitor()) else { assert false; return }
+    let .Some(m_ix) = app.click(m_rect.x + 1u16, m_rect.y) else { assert false; return }
+    let .Some(m_msg) = app.rt.msg_at(m_ix) else { assert false; return }
+    let _ = apply_msg(mut s, m_msg, app.now_ns)
+
+    // First fixture sample (no-swap case): shows MemAvailable RAM, No swap, warming rates
+    apply_monitor_snapshot(mut s.monitor, make_fixture_snapshot(0u64, false), 1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.SystemMonitor
+    assert app.contains("LIVE SYSTEM MONITOR")
+    assert app.contains("CPU (24 CORES)")
+    assert app.contains("No swap configured")
+    assert app.contains("warming")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Second fixture sample (+1s, with swap): live rates, per-core bars, and sorted processes
+    apply_monitor_snapshot(mut s.monitor, make_fixture_snapshot(1u64, true), 2_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert app.contains("CPU 38.0%")
+    assert app.contains("C00 ") && app.contains("C11 ")
+    assert !app.contains("C23 ") // page 1/2 shows C00..C11 at 80x24
+    assert app.contains("beta (io)") // top CPU process (85.0%)
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Press 'c' to inspect page 2/2 (C12..C23) so all 24 cores are viewable at 80x24
+    let _ = send_key(mut app, mut s, 'c')
+    assert app.contains("C12 ") && app.contains("C23 ")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Sorting by CPU, RAM, PID, NAME + ascending/descending toggle
+    assert s.monitor.procs[0u64].pid == 42u64 // CPU desc: beta (io) 85%
+    let _ = send_key(mut app, mut s, 's')     // RAM desc: zeta-db 1 GiB
+    assert s.monitor.sort_key == ProcSort.Ram && s.monitor.procs[0u64].pid == 202u64
+    assert app.contains("RSS▼")
+    let _ = send_key(mut app, mut s, 'o')     // RAM asc: kappa 1 MiB
+    assert !s.monitor.sort_desc && s.monitor.procs[0u64].pid == 808u64
+    assert app.contains("RSS▲")
+    let _ = send_key(mut app, mut s, '3')     // PID asc: 42
+    assert s.monitor.sort_key == ProcSort.Pid && s.monitor.procs[0u64].pid == 42u64
+    let _ = send_key(mut app, mut s, '4')     // NAME asc: alpha-worker
+    assert s.monitor.sort_key == ProcSort.Name && s.monitor.procs[0u64].pid == 101u64
+    let _ = send_key(mut app, mut s, '1')     // CPU desc again
+    assert s.monitor.sort_key == ProcSort.Cpu && s.monitor.sort_desc
+
+    // Pause freezes sampling while scrolling, sorting, and paused resize clamping continue working
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.monitor.paused && app.contains("PAUSED")
+    assert !should_sample_monitor(s.monitor, 5_000_000_000u64, 80u16, 24u16)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    assert s.monitor.selected_idx == 1u64
+    let _ = send_key(mut app, mut s, terminal.KEY_END)
+    assert s.monitor.selected_idx == 9u64
+    assert s.monitor.scroll_top > 0u64
+    // Resize while paused: expanding to 120x40 and shrinking back to 80x24 keeps End selection visible!
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.monitor.selected_idx == 9u64 && s.monitor.scroll_top == 0u64
+    assert app.contains("▸ ") && app.contains("kappa")
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.monitor.selected_idx == 9u64
+    assert s.monitor.selected_idx >= s.monitor.scroll_top && s.monitor.selected_idx < s.monitor.scroll_top + s.monitor.last_visible_rows
+    assert app.contains("kappa")
+    let _ = send_key(mut app, mut s, terminal.KEY_HOME)
+    assert s.monitor.selected_idx == 0u64 && s.monitor.scroll_top == 0u64
+    let _ = send_key(mut app, mut s, 'p')
+    assert !s.monitor.paused && s.monitor.reset_baseline_next
+
+    // All 8 themes cycle live + Monochrome passes audits
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Wide threshold 108x32 and large 120x40 show all 24 cores, 4 I/O sparklines, sum scope, zero ellipses
+    app.resize(108u16, 32u16)
+    render_frame(mut app, mut s)
+    assert app.contains("C00 ") && app.contains("C23 ")
+    assert app.contains("sda whole") && app.contains("sum(2if) filtered")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("C00 ") && app.contains("C11 ") && app.contains("C12 ") && app.contains("C23 ")
+    assert app.contains("DSK RD ") && app.contains("DSK WR ") && app.contains("NET RX ") && app.contains("NET TX ")
+    assert app.contains("sda whole") && app.contains("sum(2if) excl lo/virt")
+    assert app.contains("MEM%") && app.contains("LOAD")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 72x24 and 36x12 display clean centered resize notice and freeze sampling & keys
+    app.resize(72u16, 24u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !should_sample_monitor(s.monitor, 9_000_000_000u64, 72u16, 24u16)
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !should_sample_monitor(s.monitor, 9_000_000_000u64, 36u16, 12u16)
+    let _ = send_key(mut app, mut s, 's') // ignored while undersized
+    assert s.monitor.sort_key == ProcSort.Cpu
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Unsupported / unreadable /proc renders honest message without fake data
+    apply_monitor_snapshot(mut s.monitor, HostSnapshot { supported: false, status_note: "Unable to read /proc on this host" }, 4_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert app.contains("Unable to read /proc on this host")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Esc returns to gallery preserving gallery settings; 'm' re-enters and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.frame_style == FrameStyle.Double && s.tempo == Tempo.Fast
+    assert app.contains("Returned from Live System Monitor")
+    assert_clean_audit(app)
+    let _ = send_key(mut app, mut s, 'm')
+    assert s.mode == AppMode.SystemMonitor
     assert send_key(mut app, mut s, 'q') == tui.Action.Quit
 }

@@ -1,0 +1,821 @@
+/// Pure Linux `/proc` parsing, whole-disk & network filtering, delta/rate computation,
+/// PID-reuse-safe process tracking, sorting, and human-readable unit formatting
+/// for the Live System Monitor. Zero I/O or host side effects so tests run deterministically
+/// on realistic fixtures.
+namespace blood_tui_demo
+
+pub const MON_HIST_LEN: u64 = 60u64
+pub const MON_CLK_TCK: u64 = 100u64
+pub const MON_PAGE_KB: u64 = 4u64
+pub const MON_MAX_CORES: u64 = 256u64
+
+/// Process table sort key.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProcSort {
+    Cpu,
+    Ram,
+    Pid,
+    Name,
+}
+
+pub fn ProcSort.next(s: ProcSort) -> ProcSort {
+    match s {
+        .Cpu => .Ram,
+        .Ram => .Pid,
+        .Pid => .Name,
+        .Name => .Cpu,
+    }
+}
+
+pub fn ProcSort.label(s: ProcSort) -> str {
+    match s {
+        .Cpu => "CPU",
+        .Ram => "RAM",
+        .Pid => "PID",
+        .Name => "NAME",
+    }
+}
+
+/// Raw cumulative CPU ticks parsed from one `/proc/stat` line (`cpu` or `cpuN`).
+@derive(Copy, std.Eq, std.Show)
+pub struct CpuCounter {
+    pub busy: u64 = 0u64,
+    pub total: u64 = 0u64,
+}
+
+/// Parsed `/proc/stat` snapshot (aggregate + per-core counters).
+pub struct CpuSnapshot {
+    pub valid: bool = false,
+    pub agg: CpuCounter = CpuCounter {},
+    pub cores: Vec<CpuCounter> = [],
+}
+
+/// Parsed `/proc/meminfo` snapshot (values in KiB).
+@derive(Copy, std.Eq, std.Show)
+pub struct MemSnapshot {
+    pub valid: bool = false,
+    pub mem_total_kb: u64 = 0u64,
+    pub mem_used_kb: u64 = 0u64,
+    pub mem_avail_used: bool = false,
+    pub buffers_kb: u64 = 0u64,
+    pub cached_kb: u64 = 0u64,
+    pub swap_total_kb: u64 = 0u64,
+    pub swap_used_kb: u64 = 0u64,
+}
+
+/// Parsed `/proc/diskstats` aggregate snapshot across deduplicated whole disks.
+pub struct DiskSnapshot {
+    pub valid: bool = false,
+    pub read_sectors: u64 = 0u64,
+    pub write_sectors: u64 = 0u64,
+    pub device_count: u64 = 0u64,
+    pub primary_name: str = "",
+}
+
+/// Parsed `/proc/net/dev` aggregate snapshot across filtered interfaces.
+pub struct NetSnapshot {
+    pub valid: bool = false,
+    pub rx_bytes: u64 = 0u64,
+    pub tx_bytes: u64 = 0u64,
+    pub iface_count: u64 = 0u64,
+    pub excluded_virt: bool = false,
+    pub primary_name: str = "",
+}
+
+/// Raw parsed fields from one `/proc/<pid>/stat` file.
+pub struct RawProc {
+    pub pid: u64 = 0u64,
+    pub comm: str = "",
+    pub state_ch: u8 = 63u8, // '?'
+    pub cpu_ticks: u64 = 0u64,
+    pub starttime: u64 = 0u64,
+    pub rss_kb: u64 = 0u64,
+}
+
+/// Computed process row displayed in the sortable process table.
+pub struct ProcRow {
+    pub pid: u64 = 0u64,
+    pub name: str = "",
+    pub state_ch: u8 = 63u8,
+    pub cpu_x10: u64 = 0u64, // tenths of a percent (`123` = `12.3%`, Irix mode)
+    pub rss_kb: u64 = 0u64,
+}
+
+/// Previous-sample process identity + CPU ticks for O(log N) PID-reuse-safe delta matching.
+@derive(Copy, std.Eq)
+pub struct PrevProcTick {
+    pub pid: u64 = 0u64,
+    pub starttime: u64 = 0u64,
+    pub cpu_ticks: u64 = 0u64,
+}
+
+/// Complete single-point raw host snapshot passed into `apply_monitor_snapshot`.
+pub struct HostSnapshot {
+    pub supported: bool = true,
+    pub status_note: str = "",
+    pub cpu: CpuSnapshot = CpuSnapshot {},
+    pub mem: MemSnapshot = MemSnapshot {},
+    pub disk: DiskSnapshot = DiskSnapshot {},
+    pub net: NetSnapshot = NetSnapshot {},
+    pub procs: Vec<RawProc> = [],
+    pub procs_readable: bool = false,
+}
+
+// ============================================================================
+// Low-Level ASCII Byte Parsing Helpers (Allocation-Light & Total)
+// ============================================================================
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Returns `true` iff `s` is non-empty and consists solely of ASCII decimal digits.
+pub fn is_all_digits(s: str) -> bool {
+    let bs = std.bytes.of_str(s).view_of()
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len {
+        if !is_ascii_digit(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn parse_u64_slice(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > bs.len { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let ch = bs[i]
+        if !is_ascii_digit(ch) { return .None }
+        let d = (ch - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .Some(18_446_744_073_709_551_615u64)
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_slice(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    if start >= end || end > bs.len { return .None }
+    let pos = start
+    let neg = false
+    if bs[pos] == 45u8 { // '-'
+        neg = true
+        pos += 1u64
+    }
+    let .Some(u) = parse_u64_slice(bs, pos, end) else { return .None }
+    if neg { .Some(-(u.to_i64())) } else { .Some(u.to_i64()) }
+}
+
+/// Reads next whitespace-delimited token range `[tok_s, tok_e)` starting at `pos` inside `[0, limit)`.
+priv fn next_tok(bs: [u8], pos: u64, limit: u64) -> (u64, u64, u64) {
+    let i = pos
+    while i < limit && is_ascii_space(bs[i]) { i += 1u64 }
+    let s = i
+    while i < limit && !is_ascii_space(bs[i]) { i += 1u64 }
+    (s, i, i)
+}
+
+priv fn bytes_eq_str(bs: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit).view_of()
+    if end - start != lb.len { return false }
+    for i in 0..lb.len {
+        if bs[start + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_starts_with(bs: [u8], start: u64, end: u64, prefix: str) -> bool {
+    let pb = std.bytes.of_str(prefix).view_of()
+    if end - start < pb.len { return false }
+    for i in 0..pb.len {
+        if bs[start + i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn slice_to_safe_str(bs: [u8], start: u64, end: u64, max_chars: u64) -> str {
+    let out = std.text.with_capacity(std.num.min<u64>(end - start, max_chars))
+    let count: u64 = 0u64
+    let i = start
+    while i < end && count < max_chars {
+        let b = bs[i]
+        if b >= 32u8 && b <= 126u8 {
+            let arr: [u8; 1] = [b]
+            try { out.push_utf8(arr[0..1])? } catch { std.Malformed { .. } => out.push("?") }
+        } else if b == 9u8 {
+            out.push(" ")
+        } else if b < 32u8 || b == 127u8 {
+            out.push("?")
+        } else {
+            // Non-ASCII byte: replace safely to guarantee single-cell printable ASCII/UTF-8 width
+            out.push("?")
+        }
+        count += 1u64
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// 1. `/proc/stat` Parser (Aggregate + Per-Core CPU Counters)
+// ============================================================================
+
+priv fn parse_cpu_line(bs: [u8], start: u64, end: u64) -> Option<CpuCounter> {
+    // Fields after `cpu`/`cpuN`: user nice system idle iowait irq softirq steal [guest guest_nice]
+    // Note: Linux `user` and `nice` already include `guest` and `guest_nice`; do not double-add them.
+    let vals: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let pos = start
+    let parsed: u64 = 0u64
+    for idx in 0..8u64 {
+        let (ts, te, nxt) = next_tok(bs, pos, end)
+        if ts >= te { break }
+        let .Some(v) = parse_u64_slice(bs, ts, te) else { break }
+        vals[idx] = v
+        parsed += 1u64
+        pos = nxt
+    }
+    if parsed < 4u64 { return .None }
+    let idle_all = vals[3u64].wrapping_add(vals[4u64])
+    let non_idle = vals[0u64]
+        .wrapping_add(vals[1u64])
+        .wrapping_add(vals[2u64])
+        .wrapping_add(vals[5u64])
+        .wrapping_add(vals[6u64])
+        .wrapping_add(vals[7u64])
+    .Some(CpuCounter { busy: non_idle, total: idle_all.wrapping_add(non_idle) })
+}
+
+pub fn parse_proc_stat(text: [u8]) -> CpuSnapshot {
+    let snap = CpuSnapshot {}
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let le = pos
+        while le < text.len && text[le] != 10u8 { le += 1u64 }
+        let (ts, te, nxt) = next_tok(text, pos, le)
+        if ts < te && bytes_starts_with(text, ts, te, "cpu") {
+            let tok_len = te - ts
+            if tok_len == 3u64 {
+                if parse_cpu_line(text, nxt, le) is .Some(c) {
+                    snap.agg = c
+                    snap.valid = true
+                }
+            } else if snap.cores.len() < MON_MAX_CORES {
+                if parse_u64_slice(text, ts + 3u64, te) is .Some(_) {
+                    if parse_cpu_line(text, nxt, le) is .Some(c) {
+                        snap.cores.push(c)
+                    }
+                }
+            }
+        }
+        pos = if le < text.len { le + 1u64 } else { text.len }
+    }
+    snap
+}
+
+/// Computes CPU utilization in tenths of a percent (`0..=1000`), handling counter resets/wraps safely.
+pub fn cpu_delta_pct_x10(prev: CpuCounter, cur: CpuCounter) -> u64 {
+    if cur.total <= prev.total || cur.busy < prev.busy { return 0u64 }
+    let d_tot = cur.total - prev.total
+    let d_busy = std.num.min<u64>(cur.busy - prev.busy, d_tot)
+    std.num.min<u64>(1000u64, (d_busy * 1000u64 + (d_tot / 2u64)) / d_tot)
+}
+
+// ============================================================================
+// 2. `/proc/meminfo` Parser (`MemAvailable`-Based Memory + Swap)
+// ============================================================================
+
+pub fn parse_proc_meminfo(text: [u8]) -> MemSnapshot {
+    let mem_total: u64 = 0u64
+    let mem_avail: u64 = 0u64
+    let has_avail = false
+    let mem_free: u64 = 0u64
+    let buffers: u64 = 0u64
+    let cached: u64 = 0u64
+    let swap_total: u64 = 0u64
+    let swap_free: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let le = pos
+        while le < text.len && text[le] != 10u8 { le += 1u64 }
+        let (ks, ke, nxt) = next_tok(text, pos, le)
+        if ks < ke {
+            let (vs, ve, _) = next_tok(text, nxt, le)
+            if parse_u64_slice(text, vs, ve) is .Some(v) {
+                if bytes_eq_str(text, ks, ke, "MemTotal:") { mem_total = v }
+                else if bytes_eq_str(text, ks, ke, "MemAvailable:") { mem_avail = v; has_avail = true }
+                else if bytes_eq_str(text, ks, ke, "MemFree:") { mem_free = v }
+                else if bytes_eq_str(text, ks, ke, "Buffers:") { buffers = v }
+                else if bytes_eq_str(text, ks, ke, "Cached:") { cached = v }
+                else if bytes_eq_str(text, ks, ke, "SwapTotal:") { swap_total = v }
+                else if bytes_eq_str(text, ks, ke, "SwapFree:") { swap_free = v }
+            }
+        }
+        pos = if le < text.len { le + 1u64 } else { text.len }
+    }
+
+    if mem_total == 0u64 { return MemSnapshot {} }
+    let mem_used: u64 = if has_avail {
+        mem_total - std.num.min<u64>(mem_avail, mem_total)
+    } else {
+        let reclaim = mem_free.wrapping_add(buffers).wrapping_add(cached)
+        mem_total - std.num.min<u64>(reclaim, mem_total)
+    }
+    let swap_used = if swap_total > 0u64 {
+        swap_total - std.num.min<u64>(swap_free, swap_total)
+    } else {
+        0u64
+    }
+
+    MemSnapshot {
+        valid: true,
+        mem_total_kb: mem_total,
+        mem_used_kb: mem_used,
+        mem_avail_used: has_avail,
+        buffers_kb: buffers,
+        cached_kb: cached,
+        swap_total_kb: swap_total,
+        swap_used_kb: swap_used,
+    }
+}
+
+// ============================================================================
+// 3. `/proc/diskstats` Parser (Whole-Disk Deduplication: sda vs sda1/2/3)
+// ============================================================================
+
+priv fn is_virtual_block_name(bs: [u8], s: u64, e: u64) -> bool {
+    bytes_starts_with(bs, s, e, "loop")
+        || bytes_starts_with(bs, s, e, "ram")
+        || bytes_starts_with(bs, s, e, "zram")
+        || bytes_starts_with(bs, s, e, "sr")
+        || bytes_starts_with(bs, s, e, "dm-")
+        || bytes_starts_with(bs, s, e, "md")
+}
+
+/// Identifies whole-disk Linux block device names when `/sys/block` list is unavailable.
+/// Accepts `sda`, `vda`, `nvme0n1`, `mmcblk0`; rejects partitions `sda1`, `nvme0n1p1`, `mmcblk0p2`, `loop0`.
+pub fn is_whole_disk_name(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n < 3u64 || is_virtual_block_name(bs, s, e) { return false }
+    // sdX / vdX / hdX / xvdX: ends with ASCII lowercase letter (partitions end with digits!)
+    if bytes_starts_with(bs, s, e, "sd")
+        || bytes_starts_with(bs, s, e, "vd")
+        || bytes_starts_with(bs, s, e, "hd")
+        || bytes_starts_with(bs, s, e, "xvd")
+    {
+        let last = bs[e - 1u64]
+        return last >= 97u8 && last <= 122u8
+    }
+    // nvmeXnY (no 'p' partition suffix after 'n')
+    if bytes_starts_with(bs, s, e, "nvme") {
+        let saw_n = false
+        for i in (s + 4u64)..e {
+            if bs[i] == 110u8 { saw_n = true } // 'n'
+            else if saw_n && bs[i] == 112u8 { return false } // 'p' partition
+        }
+        return saw_n && is_ascii_digit(bs[e - 1u64])
+    }
+    // mmcblkX (no 'p' partition suffix)
+    if bytes_starts_with(bs, s, e, "mmcblk") {
+        for i in (s + 6u64)..e {
+            if !is_ascii_digit(bs[i]) { return false }
+        }
+        return n > 6u64
+    }
+    false
+}
+
+priv fn in_str_list(bs: [u8], s: u64, e: u64, list: [str]) -> bool {
+    for i in 0..list.len {
+        if bytes_eq_str(bs, s, e, list[i]) { return true }
+    }
+    false
+}
+
+/// Parses `/proc/diskstats` summing only whole block devices (avoiding partition double-counting).
+/// When `sys_block` (from `/sys/block`) is non-empty, it authoritatively defines whole devices
+/// (excluding virtual `loop*`/`ram*`/`zram*`/`dm-*` unless no physical disks match).
+pub fn parse_proc_diskstats(text: [u8], sys_block: [str]) -> DiskSnapshot {
+    let snap = DiskSnapshot {}
+    let use_sys = sys_block.len > 0u64
+
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let le = pos
+        while le < text.len && text[le] != 10u8 { le += 1u64 }
+        // Fields: 0=major 1=minor 2=name 3=reads 4=rmerged 5=r_sectors 6=r_ms 7=writes 8=wmerged 9=w_sectors
+        let (_, _, p1) = next_tok(text, pos, le)
+        let (_, _, p2) = next_tok(text, p1, le)
+        let (ns, ne, p3) = next_tok(text, p2, le)
+        if ns < ne {
+            let keep = if use_sys {
+                in_str_list(text, ns, ne, sys_block) && !is_virtual_block_name(text, ns, ne)
+            } else {
+                is_whole_disk_name(text, ns, ne)
+            }
+            if keep {
+                let (_, _, p4) = next_tok(text, p3, le)
+                let (_, _, p5) = next_tok(text, p4, le)
+                let (rs, re, p6) = next_tok(text, p5, le) // field 6 (idx 5): sectors read
+                let (_, _, p7) = next_tok(text, p6, le)
+                let (_, _, p8) = next_tok(text, p7, le)
+                let (_, _, p9) = next_tok(text, p8, le)
+                let (ws, we, _) = next_tok(text, p9, le) // field 10 (idx 9): sectors written
+                if parse_u64_slice(text, rs, re) is .Some(rsec) {
+                    if parse_u64_slice(text, ws, we) is .Some(wsec) {
+                        snap.read_sectors = snap.read_sectors.wrapping_add(rsec)
+                        snap.write_sectors = snap.write_sectors.wrapping_add(wsec)
+                        if snap.device_count == 0u64 {
+                            snap.primary_name = slice_to_safe_str(text, ns, ne, 16u64)
+                        }
+                        snap.device_count += 1u64
+                        snap.valid = true
+                    }
+                }
+            }
+        }
+        pos = if le < text.len { le + 1u64 } else { text.len }
+    }
+    snap
+}
+
+// ============================================================================
+// 4. `/proc/net/dev` Parser (Excludes `lo` & Virtual Container Bridges/Veths)
+// ============================================================================
+
+priv fn is_virtual_net_iface(bs: [u8], s: u64, e: u64) -> bool {
+    bytes_starts_with(bs, s, e, "veth")
+        || bytes_starts_with(bs, s, e, "br-")
+        || bytes_starts_with(bs, s, e, "docker")
+        || bytes_starts_with(bs, s, e, "virbr")
+        || bytes_starts_with(bs, s, e, "cni")
+        || bytes_starts_with(bs, s, e, "flannel")
+        || bytes_starts_with(bs, s, e, "cali")
+        || bytes_starts_with(bs, s, e, "podman")
+        || bytes_starts_with(bs, s, e, "tun")
+        || bytes_starts_with(bs, s, e, "tap")
+        || bytes_starts_with(bs, s, e, "wg")
+}
+
+/// Parses `/proc/net/dev`, always excluding loopback (`lo`) and preferring physical/host NICs
+/// (excluding container `veth*`/`br-*`/`docker*` bridges to avoid double counting). Falls back
+/// to all non-`lo` interfaces if a container/VM exposes only virtual NICs.
+pub fn parse_proc_net_dev(text: [u8]) -> NetSnapshot {
+    let phys_rx: u64 = 0u64
+    let phys_tx: u64 = 0u64
+    let phys_cnt: u64 = 0u64
+    let phys_name = ""
+
+    let all_rx: u64 = 0u64
+    let all_tx: u64 = 0u64
+    let all_cnt: u64 = 0u64
+    let all_name = ""
+
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let le = pos
+        while le < text.len && text[le] != 10u8 { le += 1u64 }
+        // Find ':' separating interface name from counters (handles `eth0:12345` with no space!)
+        let colon = pos
+        while colon < le && text[colon] != 58u8 { colon += 1u64 }
+        if colon < le {
+            let ns = pos
+            while ns < colon && is_ascii_space(text[ns]) { ns += 1u64 }
+            let ne = colon
+            while ne > ns && is_ascii_space(text[ne - 1u64]) { ne -= 1u64 }
+            if ns < ne && !bytes_eq_str(text, ns, ne, "lo") {
+                // Right of ':': token 0 = rx_bytes, token 8 = tx_bytes
+                let p = colon + 1u64
+                let (rxs, rxe, nxt) = next_tok(text, p, le)
+                if parse_u64_slice(text, rxs, rxe) is .Some(rx) {
+                    p = nxt
+                    for _ in 0..7 {
+                        let (_, _, np) = next_tok(text, p, le)
+                        p = np
+                    }
+                    let (txs, txe, _) = next_tok(text, p, le)
+                    if parse_u64_slice(text, txs, txe) is .Some(tx) {
+                        all_rx = all_rx.wrapping_add(rx)
+                        all_tx = all_tx.wrapping_add(tx)
+                        if all_cnt == 0u64 { all_name = slice_to_safe_str(text, ns, ne, 16u64) }
+                        all_cnt += 1u64
+                        if !is_virtual_net_iface(text, ns, ne) {
+                            phys_rx = phys_rx.wrapping_add(rx)
+                            phys_tx = phys_tx.wrapping_add(tx)
+                            if phys_cnt == 0u64 { phys_name = slice_to_safe_str(text, ns, ne, 16u64) }
+                            phys_cnt += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        pos = if le < text.len { le + 1u64 } else { text.len }
+    }
+
+    if phys_cnt > 0u64 {
+        NetSnapshot {
+            valid: true,
+            rx_bytes: phys_rx,
+            tx_bytes: phys_tx,
+            iface_count: phys_cnt,
+            excluded_virt: all_cnt > phys_cnt,
+            primary_name: phys_name,
+        }
+    } else if all_cnt > 0u64 {
+        NetSnapshot {
+            valid: true,
+            rx_bytes: all_rx,
+            tx_bytes: all_tx,
+            iface_count: all_cnt,
+            excluded_virt: false,
+            primary_name: all_name,
+        }
+    } else {
+        NetSnapshot {}
+    }
+}
+
+/// Computes bytes/second rate from counter delta and elapsed nanoseconds (`dt_ns`),
+/// returning `0` on counter wrap/reset or zero elapsed time.
+pub fn rate_bytes_per_sec(prev: u64, cur: u64, unit_bytes: u64, dt_ns: u64) -> u64 {
+    if cur < prev || dt_ns == 0u64 { return 0u64 }
+    let d_units = (cur - prev).to_f64()
+    let bytes = d_units * unit_bytes.to_f64()
+    let secs = dt_ns.to_f64() * 1.0e-9
+    if secs <= 0.001 { return 0u64 }
+    let bps = bytes / secs
+    if bps <= 0.0 { 0u64 } else { bps.to_u64() }
+}
+
+// ============================================================================
+// 5. `/proc/<pid>/stat` Parser (Safe Against Spaces, Parens & Control Chars)
+// ============================================================================
+
+/// Parses a single `/proc/<pid>/stat` line using the canonical first-`(` to last-`)` rule
+/// so process names containing spaces, nested parentheses, or control bytes never misalign fields.
+pub fn parse_proc_pid_stat(bs: [u8]) -> Option<RawProc> {
+    if bs.len < 8u64 { return .None }
+    // Locate FIRST '(' and LAST ')'
+    let lparen = bs.len
+    for i in 0..bs.len {
+        if bs[i] == 40u8 { lparen = i; break } // '('
+    }
+    if lparen == bs.len || lparen == 0u64 { return .None }
+
+    let rparen = bs.len
+    let ri = bs.len
+    while ri > lparen {
+        ri -= 1u64
+        if bs[ri] == 41u8 { rparen = ri; break } // ')'
+    }
+    if rparen == bs.len || rparen <= lparen { return .None }
+
+    // PID precedes '(' (trimmed of trailing space)
+    let pid_end = lparen
+    while pid_end > 0u64 && is_ascii_space(bs[pid_end - 1u64]) { pid_end -= 1u64 }
+    let pid_start: u64 = 0u64
+    while pid_start < pid_end && is_ascii_space(bs[pid_start]) { pid_start += 1u64 }
+    let .Some(pid) = parse_u64_slice(bs, pid_start, pid_end) else { return .None }
+
+    let comm = slice_to_safe_str(bs, lparen + 1u64, rparen, 24u64)
+
+    // Fields after ')': 0=state, 11=utime, 12=stime, 19=starttime, 21=rss(pages)
+    let pos = rparen + 1u64
+    let state_ch: u8 = 63u8
+    let utime: u64 = 0u64
+    let stime: u64 = 0u64
+    let starttime: u64 = 0u64
+    let rss_pages: u64 = 0u64
+
+    for fi in 0..22u64 {
+        let (ts, te, nxt) = next_tok(bs, pos, bs.len)
+        if ts >= te { return .None }
+        if fi == 0u64 {
+            let ch = bs[ts]
+            state_ch = if ch >= 33u8 && ch <= 126u8 { ch } else { 63u8 }
+        } else if fi == 11u64 {
+            let .Some(v) = parse_u64_slice(bs, ts, te) else { return .None }
+            utime = v
+        } else if fi == 12u64 {
+            let .Some(v) = parse_u64_slice(bs, ts, te) else { return .None }
+            stime = v
+        } else if fi == 19u64 {
+            let .Some(v) = parse_u64_slice(bs, ts, te) else { return .None }
+            starttime = v
+        } else if fi == 21u64 {
+            let .Some(v) = parse_i64_slice(bs, ts, te) else { return .None }
+            rss_pages = if v > 0i64 { v.to_u64() } else { 0u64 }
+        }
+        pos = nxt
+    }
+
+    .Some(RawProc {
+        pid,
+        comm,
+        state_ch,
+        cpu_ticks: utime.wrapping_add(stime),
+        starttime,
+        rss_kb: rss_pages * MON_PAGE_KB,
+    })
+}
+
+/// Binary searches sorted `prev` ticks by `pid`; computes CPU% (x10) only when `starttime` matches
+/// (preventing bogus spikes on PID reuse) and counters did not reset.
+pub fn lookup_proc_cpu_x10(
+    prev: [PrevProcTick],
+    pid: u64,
+    starttime: u64,
+    cur_ticks: u64,
+    dt_ns: u64,
+    core_count: u64,
+) -> u64 {
+    if prev.len == 0u64 || dt_ns == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = prev.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mp = prev[mid].pid
+        if mp == pid {
+            let entry = prev[mid]
+            if entry.starttime != starttime || cur_ticks <= entry.cpu_ticks {
+                return 0u64
+            }
+            let d_ticks = (cur_ticks - entry.cpu_ticks).to_f64()
+            let secs = dt_ns.to_f64() * 1.0e-9
+            if secs <= 0.001 { return 0u64 }
+            let pct_x10 = (d_ticks / (MON_CLK_TCK.to_f64() * secs)) * 1000.0
+            let max_cap = std.num.max<u64>(1u64, core_count) * 1000u64
+            return std.num.min<u64>(max_cap, (pct_x10 + 0.5).to_u64())
+        } else if mp < pid {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u64
+}
+
+// ============================================================================
+// Sorting & Human-Readable Formatting Helpers
+// ============================================================================
+
+priv fn cmp_str_ci(a: str, b: str) -> std.Ordering {
+    let ab = std.bytes.of_str(a).view_of()
+    let bb = std.bytes.of_str(b).view_of()
+    let n = std.num.min<u64>(ab.len, bb.len)
+    for i in 0..n {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+/// Sorts process rows deterministically by `sort_key` and `desc`, breaking ties cleanly by PID.
+pub fn sort_proc_rows(mut rows: Vec<ProcRow>, key: ProcSort, desc: bool) {
+    rows.sort_by(|a: ProcRow, b: ProcRow| -> std.Ordering {
+        let primary: std.Ordering = match key {
+            .Cpu => if a.cpu_x10 < b.cpu_x10 { .Less } else if a.cpu_x10 > b.cpu_x10 { .Greater } else { .Equal },
+            .Ram => if a.rss_kb < b.rss_kb { .Less } else if a.rss_kb > b.rss_kb { .Greater } else { .Equal },
+            .Pid => if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal },
+            .Name => cmp_str_ci(a.name, b.name),
+        }
+        let ordered: std.Ordering = if desc {
+            match primary { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+        } else {
+            primary
+        }
+        if ordered is .Equal {
+            // Stable secondary tie-break: higher RSS then lower PID
+            if a.rss_kb > b.rss_kb { .Less }
+            else if a.rss_kb < b.rss_kb { .Greater }
+            else if a.pid < b.pid { .Less }
+            else if a.pid > b.pid { .Greater }
+            else { .Equal }
+        } else {
+            ordered
+        }
+    })
+}
+
+/// Formats tenths-of-a-percent (`142` -> `"14.2%"`, `1000` -> `"100%"`).
+pub fn format_pct_x10(v: u64) -> str {
+    let whole = v / 10u64
+    let frac = v % 10u64
+    if whole >= 100u64 { "${whole}%" } else { "${whole}.${frac}%" }
+}
+
+/// Formats KiB memory into compact binary units (`512K`, `14.2M`, `12.5G`).
+pub fn format_kib(kb: u64) -> str {
+    if kb < 1024u64 {
+        "${kb}K"
+    } else if kb < 1024u64 * 1024u64 {
+        let m10 = (kb * 10u64) / 1024u64
+        let w = m10 / 10u64
+        let f = m10 % 10u64
+        if w >= 100u64 { "${w}M" } else { "${w}.${f}M" }
+    } else {
+        let g10 = (kb * 10u64) / (1024u64 * 1024u64)
+        let w = g10 / 10u64
+        let f = g10 % 10u64
+        if w >= 100u64 { "${w}G" } else { "${w}.${f}G" }
+    }
+}
+
+/// Formats bytes/second into compact rates (`0 B/s`, `420 B/s`, `12.4K/s`, `5.6M/s`, `1.2G/s`).
+pub fn format_bps(bps: u64) -> str {
+    if bps < 1024u64 {
+        "${bps}B/s"
+    } else if bps < 1024u64 * 1024u64 {
+        let k10 = (bps * 10u64) / 1024u64
+        let w = k10 / 10u64
+        let f = k10 % 10u64
+        if w >= 100u64 { "${w}K/s" } else { "${w}.${f}K/s" }
+    } else if bps < 1024u64 * 1024u64 * 1024u64 {
+        let m10 = (bps * 10u64) / (1024u64 * 1024u64)
+        let w = m10 / 10u64
+        let f = m10 % 10u64
+        if w >= 100u64 { "${w}M/s" } else { "${w}.${f}M/s" }
+    } else {
+        let g10 = (bps * 10u64) / (1024u64 * 1024u64 * 1024u64)
+        let w = g10 / 10u64
+        let f = g10 % 10u64
+        "${w}.${f}G/s"
+    }
+}
+
+/// Renders a fixed-width sparkline (`▁▂▃▄▅▆▇█`) from rolling history values `hist` scaled by `max_val`.
+pub fn sparkline_str(hist: [u64], width: u64, max_val: u64) -> str {
+    if width == 0u64 { return "" }
+    let glyphs: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = std.text.with_capacity(width * 3u64)
+    let len = hist.len
+    let pad = if len < width { width - len } else { 0u64 }
+    for _ in 0..pad { out.push("·") }
+    let start = if len > width { len - width } else { 0u64 }
+    let denom = std.num.max<u64>(1u64, max_val)
+    for i in start..len {
+        let v = hist[i]
+        if v == 0u64 {
+            out.push("▁")
+        } else {
+            let idx = std.num.min<u64>(7u64, (v * 7u64 + denom - 1u64) / denom)
+            out.push(glyphs[idx])
+        }
+    }
+    out
+}
+
+priv fn utf8_cols(bs: [u8]) -> u64 {
+    let cols: u64 = 0u64
+    for i in 0..bs.len {
+        if (bs[i] & 0xC0u8) != 0x80u8 { cols += 1u64 }
+    }
+    cols
+}
+
+/// Right-aligns single-width UTF-8 text into exact `width` display columns.
+pub fn pad_left(s: str, width: u64) -> str {
+    let n = utf8_cols(std.bytes.of_str(s).view_of())
+    if n >= width { return s.clone() }
+    let out = std.text.with_capacity(std.bytes.of_str(s).len() + (width - n))
+    for _ in 0..(width - n) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Left-aligns single-width UTF-8 text into exact `width` display columns (truncates cleanly without ellipses).
+pub fn pad_right_trunc(s: str, width: u64) -> str {
+    let bs = std.bytes.of_str(s).view_of()
+    let cols: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            if cols >= width { break }
+            cols += 1u64
+        }
+        i += 1u64
+        byte_end = i
+    }
+    let out = std.text.with_capacity(byte_end + (width - cols))
+    try { out.push_utf8(bs[0..byte_end])? } catch { std.Malformed { .. } => () }
+    for _ in cols..width { out.push(" ") }
+    out
+}
+
+/// Renders a compact fixed-width bar (`█` filled, `░` empty) for `pct_x10` in `0..=1000`.
+pub fn meter_bar(pct_x10: u64, cells: u64) -> str {
+    let clamped = std.num.min<u64>(1000u64, pct_x10)
+    let filled = (clamped * cells + 500u64) / 1000u64
+    let out = std.text.with_capacity(cells * 3u64)
+    for i in 0..cells {
+        out.push(if i < filled { "█" } else { "░" })
+    }
+    out
+}

@@ -15,6 +15,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with absolute-direction WASD/Arrow steering (`W/↑` north, `A/←` west, `S/↓` south, `D/→` east), curved momentum flight with fading engine trails, smooth 32-heading shortest-arc nose rotation, edge wraparound, continuous straight forward auto-fire including through turns, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
 - **Signal Hunter radio telescope (`f` or ribbon badge):** Purely local, silent full-screen radio observatory console with a live scrolling spectrum waterfall (frequency scale, highlighted passband, drifting interference, vivid beacon carriers), continuous Braille sub-pixel oscilloscope over a faint graticule, aspect-correct circular rotating azimuth radar with fading sweep and pulsing linked returns, gradual message descrambling decoder, timestamped rolling intercept log, and 8 theme-specific observatories & handcrafted fictional transmissions (including Arctic research in `Aurora Ice`, neon city surveillance in `Neon Dusk`, and paranormal signals in `Blood Red`).
 - **3D Graphics Lab (`3` or ribbon badge):** Full-screen interactive 3D showcase built purely in Blood with perspective projection, depth handling, aspect correction, half-block pixel shading, and high-resolution Braille wireframes across 6 scenes: **Mountains** (animated multicolored procedural alpine heightfield with lit/shadowed facets, snowy ridges, glints, and atmospheric horizon), **Cube**, **Sphere**, **Torus**, **Wave Surface**, and **Globe** (spinning Earth with illuminated continents, twilight terminator, and night-side lights). Supports all 8 themes + Monochrome and scales to fill large terminals.
+- **Live System Monitor (`m` or ribbon badge):** Read-only local Linux `/proc` system monitor refreshing ~1s only while active, featuring aggregate & per-core CPU bars/history (with `c` core-page cycling for 24+ cores and simultaneous 24-core view at `120×40+`), `MemAvailable`-based memory & swap meters (including no-swap detection), deduplicated whole-disk read/write and filtered network RX/TX rate sparklines, and a scrollable, sortable live process table (`CPU`, `RAM`, `PID`, `NAME`) using short `comm` names only.
 
 See [ROADMAP.md](ROADMAP.md) for upcoming planned milestones.
 
@@ -52,6 +53,7 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 | `g` | Launch **Shard Run** full-screen flight (or click the ribbon badge) |
 | `f` | Launch **Signal Hunter** full-screen radio telescope (or click the ribbon badge) |
 | `3` | Launch **3D Graphics Lab** full-screen 3D showcase (or click the ribbon badge) |
+| `m` | Launch **Live System Monitor** full-screen `/proc` monitor (or click the ribbon badge) |
 | `s` | Cycle animation tempo (`0.5x`, `1.0x`, `2.0x`) |
 | `r` | Reset primary progress meter to `0%` |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
@@ -106,6 +108,27 @@ Explore 6 real-time 3D scenes (**1** Mountains, **2** Cube, **3** Sphere, **4** 
 | `p` | Play / pause scene animation (camera & scene switching remain active) |
 | `t` | Cycle through all 8 gallery themes live |
 | `r` | Reset current scene camera & animation |
+| `Esc` | Return to gallery (preserving gallery settings) |
+| `q` / `Ctrl+C` | Quit cleanly and restore terminal |
+
+### Live System Monitor Controls, Sources & Caveats
+
+Reads local Linux host telemetry directly via read-only `/proc` files at a ~1s cadence only while in Monitor mode (zero elevated privileges, no external commands or shell pipelines, no process control, and no synthetic live values when unavailable):
+
+- **CPU (`/proc/stat`):** Aggregate history sparkline and per-core utilization computed from `busy/total` tick deltas (excluding double-counted guest fields). On `80×24` terminals with many cores, press `c` to page across all cores (`12/page`); at `120×40+`, up to 24 cores display simultaneously.
+- **Memory & Swap (`/proc/meminfo`):** Memory usage uses `MemTotal - MemAvailable` (falling back to `Free+Buffers+Cached` if `MemAvailable` is absent). Swap handles `SwapTotal = 0` cleanly (`No swap configured`).
+- **Disk I/O (`/proc/diskstats` + `/sys/block`):** Aggregates whole physical block devices only (e.g. `sda`, excluding partitions like `sda1`–`sda3` and virtual `loop`/`ram`/`dm` devices to avoid double-counting) at 512 bytes/sector over exact elapsed time.
+- **Network I/O (`/proc/net/dev`):** Always excludes loopback (`lo`) and excludes virtual container bridges/veths (`veth*`, `br-*`, `docker*`, etc.) when host NICs exist (falling back to all non-`lo` interfaces otherwise); active scope is shown in the I/O panel.
+- **Processes (`/proc/<pid>/stat`):** Displays PID, sanitized short `comm` name only (never reads `cmdline` or environment), state, Irix-mode CPU% (with `starttime` PID-reuse guard), and resident memory (`RSS`). Rate fields display `--` / `warming` on the first sample until the first 1s delta completes. Standard Linux `CLK_TCK = 100 Hz` and `4096 B` (`4 KiB`) page size are assumed for `/proc/<pid>/stat` tick and RSS conversions.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` (or `j` / `k`), `PgUp` / `PgDn`, `Home` / `End` | Scroll process table selection |
+| `s` (or `1`–`4`) | Cycle or select sort column (`1` CPU, `2` RAM, `3` PID, `4` NAME) |
+| `o` | Toggle ascending / descending sort order |
+| `c` | Page through per-core CPU bars (on narrow terminals or >24 cores) |
+| `p` | Freeze / resume 1s sampling (scrolling, sorting, and theme cycling remain active) |
+| `t` | Cycle through all 8 gallery themes live |
 | `Esc` | Return to gallery (preserving gallery settings) |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
 

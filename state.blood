@@ -499,6 +499,7 @@ pub enum AppMode {
     ShardRun,
     SignalHunter,
     GraphicsLab,
+    SystemMonitor,
 }
 
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
@@ -529,6 +530,7 @@ pub fn id_effects_card() -> tui.Id { id_right().child("effects_card") }
 pub fn id_launch_game() -> tui.Id { id_root().child("ribbon").child("launch_game") }
 pub fn id_launch_signal() -> tui.Id { id_root().child("ribbon").child("launch_signal") }
 pub fn id_launch_lab() -> tui.Id { id_root().child("ribbon").child("launch_lab") }
+pub fn id_launch_monitor() -> tui.Id { id_root().child("ribbon").child("launch_monitor") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -569,6 +571,10 @@ pub enum Msg {
     LabTogglePause,
     LabReset,
     LabNextTheme,
+    MonitorEnter,
+    MonitorExit,
+    MonitorTogglePause,
+    MonitorNextTheme,
 }
 
 /// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
@@ -600,6 +606,7 @@ pub struct State {
     pub signal_run_seq: u64 = 0u64,
     pub signal: SignalState = SignalState.new(DEFAULT_FX_SEED),
     pub lab: LabState = LabState.new(DEFAULT_FX_SEED),
+    pub monitor: MonitorState = MonitorState.new(),
 }
 
 pub fn State.new(start_ns: u64) -> State {
@@ -901,6 +908,33 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.dropdown_cursor = s.palette.index()
             .Redraw
         },
+        .MonitorEnter => {
+            s.dropdown_open = false
+            s.monitor = MonitorState.start()
+            s.mode = .SystemMonitor
+            .Redraw
+        },
+        .MonitorExit => {
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Live System Monitor (${s.monitor.procs.len()} procs)"
+            s.last_event = "Monitor -> ${s.monitor.procs.len()} procs"
+            .Redraw
+        },
+        .MonitorTogglePause => {
+            if !(s.mode is .SystemMonitor) { return .None }
+            s.monitor.paused = !s.monitor.paused
+            if !s.monitor.paused {
+                s.monitor.reset_baseline_next = true
+            }
+            .Redraw
+        },
+        .MonitorNextTheme => {
+            if !(s.mode is .SystemMonitor) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
     }
 }
 
@@ -1005,6 +1039,42 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
         return .None
     }
 
+    if s.mode is .SystemMonitor {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .MonitorExit, now_ns) }
+        if s.last_cols < MIN_MON_COLS || s.last_rows < MIN_MON_ROWS { return .None }
+        s.monitor.last_visible_rows = monitor_visible_rows(s.last_cols, s.last_rows)
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .MonitorTogglePause, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .MonitorNextTheme, now_ns) }
+        if is_key(ev, 's') || is_key(ev, 'S') { monitor_cycle_sort(mut s.monitor); return .Redraw }
+        if is_key(ev, 'o') || is_key(ev, 'O') { monitor_toggle_order(mut s.monitor); return .Redraw }
+        if is_key(ev, 'c') || is_key(ev, 'C') { monitor_next_core_page(mut s.monitor); return .Redraw }
+        if is_key(ev, '1') { monitor_set_sort(mut s.monitor, .Cpu); return .Redraw }
+        if is_key(ev, '2') { monitor_set_sort(mut s.monitor, .Ram); return .Redraw }
+        if is_key(ev, '3') { monitor_set_sort(mut s.monitor, .Pid); return .Redraw }
+        if is_key(ev, '4') { monitor_set_sort(mut s.monitor, .Name); return .Redraw }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') {
+            return if monitor_scroll(mut s.monitor, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'k') {
+            return if monitor_scroll(mut s.monitor, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_PAGE_DOWN) {
+            let step = s.monitor.last_visible_rows.to_i64()
+            return if monitor_scroll(mut s.monitor, step) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_PAGE_UP) {
+            let step = -(s.monitor.last_visible_rows.to_i64())
+            return if monitor_scroll(mut s.monitor, step) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_HOME) {
+            return if monitor_jump(mut s.monitor, false) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_END) {
+            return if monitor_jump(mut s.monitor, true) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
     if s.dropdown_open {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
             return apply_msg(mut s, .DropdownCancel, now_ns)
@@ -1033,6 +1103,7 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
     if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .GameEnter, now_ns) }
     if is_key(ev, 'f') || is_key(ev, 'F') { return apply_msg(mut s, .SignalEnter, now_ns) }
     if is_key(ev, '3') { return apply_msg(mut s, .LabEnter, now_ns) }
+    if is_key(ev, 'm') || is_key(ev, 'M') { return apply_msg(mut s, .MonitorEnter, now_ns) }
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }
