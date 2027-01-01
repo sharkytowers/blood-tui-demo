@@ -1,10 +1,11 @@
-/// "Shard Run" — Original 360-degree space arena shooter for the Blood Widget Gallery.
-/// Features 32-step aspect-aware rotation (precise taps + controlled ~2s/rev sustained turn),
-/// thrust with gentle drift and active braking, edge wraparound, continuous straight auto-fire
-/// along the current heading, omnidirectional converging threats (asteroids, tumbling debris,
-/// and pursuing alien ships) with ~1s pulsing arrival portals, an exact 10s Space nuke meter
-/// ("NUKE READY") with themed expanding blast waves, Blood Flight vampire bat-ship styling,
-/// and full 8-theme + monochrome support.
+/// "Shard Run" — Original 360-degree momentum space arena shooter for the Blood Widget Gallery.
+/// Features absolute screen-direction WASD/Arrow flight (W/↑ North, A/← West, S/↓ South, D/→ East)
+/// with fluid curved momentum, shortest-arc 32-heading nose rotation (~0.4s per 90°, remembering
+/// turn sense on 180° reversals), subtle fading engine trails along curves, edge wraparound, fast
+/// continuous straight forward auto-fire including through turns, omnidirectional converging threats
+/// (asteroids, tumbling debris, pursuing alien ships) with ~1s pulsing arrival portals, an exact
+/// 10s Space nuke meter ("NUKE READY") with themed expanding blast waves, Blood Flight vampire
+/// bat-ship styling, and full 8-theme + monochrome support.
 namespace blood_tui_demo
 
 /// Fixed-point sub-cell scale (`16` units = `1` terminal cell).
@@ -16,15 +17,16 @@ pub const MIN_TERM_ROWS: u16 = 16u16
 
 /// 32 discrete headings (`11.25°` per step; `0 = Up/0°`, `8 = Right/90°`, `16 = Down/180°`, `24 = Left/270°`).
 pub const ANGLE_STEPS: i64 = 32i64
-/// Controlled sustained rotation cadence (`62.5ms` per step -> `32 * 62.5ms = 2.00s` per 360° rev).
-pub const TURN_INTERVAL_NS: u64 = 62_500_000u64
-priv const THRUST_INTERVAL_NS: u64 = 55_000_000u64
+/// Sim-time directional intent hold window (`250ms` = 5 fixed ticks; bridges OS repeat without spam boost).
+pub const HOLD_WINDOW_MS: u64 = 250u64
+/// Close perpendicular presses within `140ms` (`hold > 110ms`) blend smoothly into a diagonal heading.
+priv const DIAG_CUTOFF_MS: u64 = 110u64
 
 /// Arena clearance goal (`1000` permille = Sector Cleared!).
 pub const REEF_GOAL: u64 = 1000u64
 pub const START_SHIELDS: u8 = 4u8
 priv const SHIELD_COOLDOWN_MS: u64 = 1800u64
-priv const FIRE_INTERVAL_MS: u64 = 185u64
+priv const FIRE_INTERVAL_MS: u64 = 145u64
 /// Telegraph duration before every initial and subsequent arrival materializes (`~1.0s`).
 pub const PORTAL_WARN_MS: u64 = 1000u64
 /// Active-play charge duration for Space Nuke (`10.0s` exact).
@@ -118,7 +120,15 @@ pub struct ScorePop {
     pub bonus: bool = false,
 }
 
-/// Complete mutable state of one Shard Run 360-degree arena flight.
+@derive(Copy)
+pub struct TrailDot {
+    pub x16: i64,
+    pub y16: i64,
+    pub ttl_ms: u64,
+    pub bright: bool,
+}
+
+/// Complete mutable state of one Shard Run 360-degree momentum arena flight.
 pub struct GameState {
     pub phase: GamePhase = .Playing,
     pub paused: bool = false,
@@ -130,17 +140,23 @@ pub struct GameState {
     pub sim_ticks: u64 = 0u64,
     pub ship_x16: i64 = 640i64,
     pub ship_y16: i64 = 176i64,
-    pub ship_vx16: i64 = 0i64,
-    pub ship_vy16: i64 = 0i64,
+    pub ship_rx16: i64 = 0i64,
+    pub ship_ry16: i64 = 0i64,
+    pub ship_vx256: i64 = 0i64,
+    pub ship_vy256: i64 = 0i64,
     pub angle: i64 = 0i64,
-    pub next_turn_ns: u64 = 0u64,
-    pub last_turn_dir: i64 = 0i64,
-    pub next_thrust_ns: u64 = 0u64,
-    pub thrust_flash_ms: u64 = 0u64,
-    pub brake_flash_ms: u64 = 0u64,
+    pub target_angle: i64 = 0i64,
+    pub turn_sense: i64 = 1i64,
+    pub last_card_angle: i64 = 0i64,
+    pub roll_sense: i64 = 0i64,
+    pub roll_boost_ms: u64 = 0u64,
+    pub intent_x: i64 = 0i64,
+    pub intent_y: i64 = 0i64,
+    pub hold_x_ms: u64 = 0u64,
+    pub hold_y_ms: u64 = 0u64,
     pub shields: u8 = START_SHIELDS,
     pub invuln_ms: u64 = 0u64,
-    pub fire_cd_ms: u64 = 120u64,
+    pub fire_cd_ms: u64 = 100u64,
     pub spawn_cd_ms: u64 = 1500u64,
     pub spawn_seq: u64 = 0u64,
     pub nuke_ms: u64 = 0u64,
@@ -158,6 +174,7 @@ pub struct GameState {
     pub portals: Vec<Portal> = [],
     pub hazards: Vec<Hazard> = [],
     pub sparks: Vec<Spark> = [],
+    pub trail: Vec<TrailDot> = [],
     pub pops: Vec<ScorePop> = [],
 }
 
@@ -280,17 +297,23 @@ pub fn GameState.start(now_ns: u64, seed: u64, play_w: u16, play_h: u16) -> Game
         sim_ticks: 0u64,
         ship_x16: sx16,
         ship_y16: sy16,
-        ship_vx16: 0i64,
-        ship_vy16: 0i64,
+        ship_rx16: 0i64,
+        ship_ry16: 0i64,
+        ship_vx256: 0i64,
+        ship_vy256: 0i64,
         angle: 0i64,
-        next_turn_ns: now_ns,
-        last_turn_dir: 0i64,
-        next_thrust_ns: now_ns,
-        thrust_flash_ms: 0u64,
-        brake_flash_ms: 0u64,
+        target_angle: 0i64,
+        turn_sense: 1i64,
+        last_card_angle: 0i64,
+        roll_sense: 0i64,
+        roll_boost_ms: 0u64,
+        intent_x: 0i64,
+        intent_y: 0i64,
+        hold_x_ms: 0u64,
+        hold_y_ms: 0u64,
         shields: START_SHIELDS,
         invuln_ms: 0u64,
-        fire_cd_ms: 120u64,
+        fire_cd_ms: 100u64,
         spawn_cd_ms: 1450u64,
         spawn_seq: 3u64,
         nuke_ms: 0u64,
@@ -304,10 +327,11 @@ pub fn GameState.start(now_ns: u64, seed: u64, play_w: u16, play_h: u16) -> Game
         progress: 0u64,
         play_w: eff_w,
         play_h: eff_h,
-        bolts: Vec.with_capacity<Bolt>(32u64),
+        bolts: Vec.with_capacity<Bolt>(40u64),
         portals: Vec.with_capacity<Portal>(12u64),
         hazards: Vec.with_capacity<Hazard>(24u64),
         sparks: Vec.with_capacity<Spark>(72u64),
+        trail: Vec.with_capacity<TrailDot>(12u64),
         pops: Vec.with_capacity<ScorePop>(12u64),
     }
 
@@ -357,53 +381,93 @@ pub fn GameState.start(now_ns: u64, seed: u64, play_w: u16, play_h: u16) -> Game
     g
 }
 
-/// Rotates the ship by one `11.25°` step (`dir = -1` CCW, `+1` CW).
-/// Single taps respond immediately; reversing direction responds immediately;
-/// sustained key repeat is rate-limited to `TURN_INTERVAL_NS` (~2.0s per full 360° rev)
-/// with zero runaway spin upon release.
-pub fn rotate_ship(mut g: GameState, dir: i64, now_ns: u64) -> bool {
-    if g.paused || !(g.phase is .Playing) || dir == 0i64 { return false }
-    let reversing = g.last_turn_dir != 0i64 && g.last_turn_dir != dir
-    if !reversing && now_ns < g.next_turn_ns {
-        return false
-    }
-    g.angle = ((g.angle + dir) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
-    g.last_turn_dir = dir
-    g.next_turn_ns = now_ns + TURN_INTERVAL_NS
-    true
+priv fn dir_to_angle(dx: i64, dy: i64) -> i64 {
+    if dx == 0i64 && dy < 0i64 { 0i64 }
+    else if dx > 0i64 && dy < 0i64 { 4i64 }
+    else if dx > 0i64 && dy == 0i64 { 8i64 }
+    else if dx > 0i64 && dy > 0i64 { 12i64 }
+    else if dx == 0i64 && dy > 0i64 { 16i64 }
+    else if dx < 0i64 && dy > 0i64 { 20i64 }
+    else if dx < 0i64 && dy == 0i64 { 24i64 }
+    else { 28i64 }
 }
 
-/// Thrusts along the ship's current 32-step facing vector with aspect correction and speed cap.
-/// Even a single tap moves the craft visibly (~2+ rows vertically / ~4+ cols horizontally).
-pub fn thrust_ship(mut g: GameState, now_ns: u64) -> bool {
-    if g.paused || !(g.phase is .Playing) { return false }
-    if now_ns < g.next_thrust_ns {
-        g.thrust_flash_ms = 220u64
-        return false
+/// Resolves effective `(ix, iy)` intent from per-axis sim-time hold timers.
+/// Close perpendicular inputs combine smoothly into a diagonal, while single-key switches
+/// cleanly expire the older axis so the ship finishes at the exact requested cardinal.
+priv fn active_intent(g: GameState) -> (i64, i64) {
+    let hx = g.hold_x_ms
+    let hy = g.hold_y_ms
+    if hx == 0u64 && hy == 0u64 { return (0i64, 0i64) }
+    if hx > 0u64 && hy == 0u64 { return (g.intent_x, 0i64) }
+    if hy > 0u64 && hx == 0u64 { return (0i64, g.intent_y) }
+    if hx > DIAG_CUTOFF_MS && hy > DIAG_CUTOFF_MS {
+        (g.intent_x, g.intent_y)
+    } else if hx > hy {
+        (g.intent_x, 0i64)
+    } else if hy > hx {
+        (0i64, g.intent_y)
+    } else {
+        (g.intent_x, g.intent_y)
     }
-    let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
-    let dvx = (HEAD_DX[idx] * 65i64 * ASPECT_X) / 100_000i64
-    let dvy = (HEAD_DY[idx] * 65i64 * ASPECT_Y) / 100_000i64
-    let nvx = g.ship_vx16 + dvx
-    let nvy = g.ship_vy16 + dvy
-    // Cap aspect-normalized speed so thrust stays easy and controllable across all 360 degrees
-    let max_vx = 18i64
-    let max_vy = 10i64
-    g.ship_vx16 = std.num.clamp<i64>(nvx, -max_vx, max_vx)
-    g.ship_vy16 = std.num.clamp<i64>(nvy, -max_vy, max_vy)
-    g.thrust_flash_ms = 220u64
-    g.next_thrust_ns = now_ns + THRUST_INTERVAL_NS
-    true
 }
 
-/// Active retro-brake (`S` / `↓`): rapidly damps drift velocity toward zero.
-pub fn brake_ship(mut g: GameState) -> bool {
-    if g.paused || !(g.phase is .Playing) { return false }
-    let nvx = (g.ship_vx16 * 45i64) / 100i64
-    let nvy = (g.ship_vy16 * 45i64) / 100i64
-    g.ship_vx16 = if nvx > -2i64 && nvx < 2i64 { 0i64 } else { nvx }
-    g.ship_vy16 = if nvy > -2i64 && nvy < 2i64 { 0i64 } else { nvy }
-    g.brake_flash_ms = 180u64
+/// Symmetric sign-preserving velocity damping (eliminates directional truncation bias).
+priv fn damp_vel(v: i64, pct: i64, snap: i64) -> i64 {
+    let sgn: i64 = if v < 0i64 { -1i64 } else { 1i64 }
+    let av = if v < 0i64 { -v } else { v }
+    let nv = (av * pct) / 100i64
+    if nv < snap { 0i64 } else { sgn * nv }
+}
+
+/// Records absolute screen-direction steering intent (`W/↑` North `(0,-1)`, `D/→` East `(1,0)`,
+/// `S/↓` South `(0,1)`, `A/←` West `(-1,0)`). Refreshes sim-time intent without adding per-event
+/// speed bursts, so key spam never boosts speed while taps, holds, and rapid 360° rolling circles
+/// all feel fluid and exact.
+pub fn steer_arena(mut g: GameState, dx: i64, dy: i64) -> bool {
+    if g.paused || !(g.phase is .Playing) || (dx == 0i64 && dy == 0i64) { return false }
+    let new_card = dir_to_angle(dx, dy)
+    let card_diff = ((new_card - g.last_card_angle) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+    let nose_diff = ((new_card - g.angle) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+    let turning = g.angle != g.target_angle
+    if card_diff == 8i64 && nose_diff <= ANGLE_STEPS / 2i64 && (turning || (g.roll_boost_ms > 0u64 && g.roll_sense == 1i64)) {
+        if g.roll_sense == -1i64 {
+            g.roll_sense = 0i64
+            g.roll_boost_ms = 0u64
+        } else {
+            g.roll_sense = 1i64
+            g.turn_sense = 1i64
+            g.roll_boost_ms = 400u64
+        }
+    } else if card_diff == 24i64 && nose_diff >= ANGLE_STEPS / 2i64 && (turning || (g.roll_boost_ms > 0u64 && g.roll_sense == -1i64)) {
+        if g.roll_sense == 1i64 {
+            g.roll_sense = 0i64
+            g.roll_boost_ms = 0u64
+        } else {
+            g.roll_sense = -1i64
+            g.turn_sense = -1i64
+            g.roll_boost_ms = 400u64
+        }
+    } else if card_diff != 0i64 {
+        g.roll_sense = 0i64
+        g.roll_boost_ms = 0u64
+    }
+    g.last_card_angle = new_card
+
+    if dx != 0i64 {
+        g.intent_x = dx
+        g.hold_x_ms = HOLD_WINDOW_MS
+        if g.roll_boost_ms > 0u64 { g.hold_y_ms = 0u64 }
+    }
+    if dy != 0i64 {
+        g.intent_y = dy
+        g.hold_y_ms = HOLD_WINDOW_MS
+        if g.roll_boost_ms > 0u64 { g.hold_x_ms = 0u64 }
+    }
+    let (ix, iy) = active_intent(g)
+    if ix != 0i64 || iy != 0i64 {
+        g.target_angle = dir_to_angle(ix, iy)
+    }
     true
 }
 
@@ -476,14 +540,14 @@ pub fn trigger_nuke(mut g: GameState) -> bool {
     true
 }
 
-/// Fires one plasma bolt straight along the ship's current 32-step heading (no enemy snapping).
+/// Fires one fast bright plasma bolt straight along the ship's current 32-step heading (even mid-turn).
 priv fn fire_auto_bolt(mut g: GameState) {
-    if g.bolts.len() >= 36u64 { return }
+    if g.bolts.len() >= 40u64 { return }
     let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
     let dx = HEAD_DX[idx]
     let dy = HEAD_DY[idx]
-    let vx = (dx * 110i64 * ASPECT_X) / 100_000i64
-    let vy = (dy * 110i64 * ASPECT_Y) / 100_000i64
+    let vx = (dx * 125i64 * ASPECT_X) / 100_000i64
+    let vy = (dy * 125i64 * ASPECT_Y) / 100_000i64
     let bx = g.ship_x16 + (dx * 32i64 * ASPECT_X) / 10_000i64
     let by = g.ship_y16 + (dy * 24i64 * ASPECT_Y) / 10_000i64
     let oct = ((idx + 2u64) / 4u64) % 8u64
@@ -563,24 +627,104 @@ priv fn spawn_portal(mut g: GameState) {
     })
 }
 
-/// One fixed `SIM_STEP_MS` (50ms) physics tick for consistent 360-degree arena motion.
+/// One fixed `SIM_STEP_MS` (50ms) physics tick for fluid 360-degree momentum arena motion.
 priv fn step_sim_tick(mut g: GameState) {
     let dt_ms = SIM_STEP_MS
     g.sim_ticks += 1u64
 
-    // 1. Ship drift, gentle space damping (every 2nd tick so single taps glide visibly), and wraparound
-    let max_x = std.num.max<i64>(FX_SCALE, g.play_w.to_i64() * FX_SCALE)
-    let max_y = std.num.max<i64>(FX_SCALE, g.play_h.to_i64() * FX_SCALE)
-    g.ship_x16 = wrap_coord(g.ship_x16 + g.ship_vx16, max_x)
-    g.ship_y16 = wrap_coord(g.ship_y16 + g.ship_vy16, max_y)
-    if (g.sim_ticks & 1u64) == 0u64 {
-        g.ship_vx16 = (g.ship_vx16 * 88i64) / 100i64
-        g.ship_vy16 = (g.ship_vy16 * 88i64) / 100i64
+    // 1. Resolve directional intent, apply curved momentum + symmetric damping, and wraparound
+    let (ix, iy) = active_intent(g)
+    let thrusting = ix != 0i64 || iy != 0i64
+    if thrusting {
+        g.target_angle = dir_to_angle(ix, iy)
     }
 
+    // Shortest-arc 32-heading nose turn: always follows shortest signed delta (remembering sense
+    // only at exact 180° tie); boosts to 2-3 steps/tick (clamped to target) only when rolling in
+    // the same shortest direction, so rapid circles stay monotonic and mid-reversal changes never backspin.
+    let diff = ((g.target_angle - g.angle) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+    if diff != 0i64 {
+        let half = ANGLE_STEPS / 2i64
+        let step_dir: i64 = if diff == half {
+            if g.roll_boost_ms > 0u64 && g.roll_sense != 0i64 {
+                g.roll_sense
+            } else if g.turn_sense < 0i64 {
+                -1i64
+            } else {
+                1i64
+            }
+        } else if diff < half {
+            1i64
+        } else {
+            -1i64
+        }
+        let dist = if step_dir > 0i64 { diff } else { ANGLE_STEPS - diff }
+        let rate: i64 = if g.roll_boost_ms > 0u64 && g.roll_sense == step_dir {
+            if dist > 8i64 { 3i64 } else { 2i64 }
+        } else {
+            1i64
+        }
+        let step = std.num.min<i64>(rate, dist)
+        g.turn_sense = step_dir
+        g.angle = ((g.angle + step_dir * step) % ANGLE_STEPS + ANGLE_STEPS) % ANGLE_STEPS
+    }
+    if g.roll_boost_ms > dt_ms {
+        g.roll_boost_ms -= dt_ms
+    } else {
+        g.roll_boost_ms = 0u64
+        g.roll_sense = 0i64
+    }
+
+    // Symmetric damping preserves lateral momentum around curves and settles cleanly to exact 0 at rest
+    let vx = damp_vel(g.ship_vx256, 86i64, 5i64)
+    let vy = damp_vel(g.ship_vy256, 86i64, 5i64)
+    if thrusting {
+        // Normalize cardinal vs diagonal intent so all directions feel uniformly balanced
+        let (ux, uy): (i64, i64) = if ix != 0i64 && iy != 0i64 {
+            (ix * 707i64, iy * 707i64)
+        } else {
+            (ix * 1000i64, iy * 1000i64)
+        }
+        let ax = (ux * 260i64 * ASPECT_X) / 100_000i64
+        let ay = (uy * 260i64 * ASPECT_Y) / 100_000i64
+        vx = std.num.clamp<i64>(vx + ax, -256i64, 256i64)
+        vy = std.num.clamp<i64>(vy + ay, -144i64, 144i64)
+    }
+    g.ship_vx256 = vx
+    g.ship_vy256 = vy
+
+    let max_x = std.num.max<i64>(FX_SCALE, g.play_w.to_i64() * FX_SCALE)
+    let max_y = std.num.max<i64>(FX_SCALE, g.play_h.to_i64() * FX_SCALE)
+    let wx256 = wrap_coord(g.ship_x16 * 16i64 + g.ship_rx16 + g.ship_vx256, max_x * 16i64)
+    let wy256 = wrap_coord(g.ship_y16 * 16i64 + g.ship_ry16 + g.ship_vy256, max_y * 16i64)
+    g.ship_x16 = wx256 / 16i64
+    g.ship_rx16 = wx256 % 16i64
+    g.ship_y16 = wy256 / 16i64
+    g.ship_ry16 = wy256 % 16i64
+
+    // Decay directional intent windows after applying this tick
+    if g.hold_x_ms > dt_ms { g.hold_x_ms -= dt_ms } else { g.hold_x_ms = 0u64 }
+    if g.hold_y_ms > dt_ms { g.hold_y_ms -= dt_ms } else { g.hold_y_ms = 0u64 }
+
+    // Emit subtle fading engine trail dots along the ship's actual curved flight path
+    let next_trail = Vec.with_capacity<TrailDot>(g.trail.len() + 1u64)
+    for i in 0..g.trail.len() {
+        let td = g.trail[i]
+        if td.ttl_ms > dt_ms {
+            next_trail.push(TrailDot { ttl_ms: td.ttl_ms - dt_ms, ..td })
+        }
+    }
+    let abs_vx = if g.ship_vx256 < 0i64 { -g.ship_vx256 } else { g.ship_vx256 }
+    let abs_vy = if g.ship_vy256 < 0i64 { -g.ship_vy256 } else { g.ship_vy256 }
+    if (abs_vx + abs_vy >= 32i64) && (g.sim_ticks % 2u64) == 0u64 && next_trail.len() < 10u64 {
+        let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
+        let tx = wrap_coord(g.ship_x16 - (HEAD_DX[idx] * 24i64 * ASPECT_X) / 10_000i64, max_x)
+        let ty = wrap_coord(g.ship_y16 - (HEAD_DY[idx] * 18i64 * ASPECT_Y) / 10_000i64, max_y)
+        next_trail.push(TrailDot { x16: tx, y16: ty, ttl_ms: 420u64, bright: thrusting })
+    }
+    g.trail = move next_trail
+
     if g.invuln_ms > dt_ms { g.invuln_ms -= dt_ms } else { g.invuln_ms = 0u64 }
-    if g.thrust_flash_ms > dt_ms { g.thrust_flash_ms -= dt_ms } else { g.thrust_flash_ms = 0u64 }
-    if g.brake_flash_ms > dt_ms { g.brake_flash_ms -= dt_ms } else { g.brake_flash_ms = 0u64 }
     if g.nuke_wave_ms > dt_ms { g.nuke_wave_ms -= dt_ms } else { g.nuke_wave_ms = 0u64 }
 
     // 2. Continuous straight auto-fire along current heading
@@ -1162,7 +1306,7 @@ priv fn paint_ship(mut buf: Vec<GCell>, w: u64, h: u64, g: GameState, blood_red:
     let idx = (((g.angle % ANGLE_STEPS) + ANGLE_STEPS) % ANGLE_STEPS).to_u64()
     let oct = ((idx + 2u64) / 4u64) % 8u64
     let shield_blink = g.invuln_ms > 0u64 && ((g.invuln_ms / 110u64) % 2u64) == 0u64
-    let thrusting = g.thrust_flash_ms > 0u64
+    let thrusting = g.hold_x_ms > 0u64 || g.hold_y_ms > 0u64
     let ex_phase = (g.elapsed_ms / 90u64) % 2u64
     let ex_gl: u8 = if thrusting { if ex_phase == 0u64 { 3u8 } else { 16u8 } } else if ex_phase == 0u64 { 16u8 } else { 17u8 }
     let ex_t: u8 = if thrusting { 6u8 } else if blood_red { 4u8 } else { 3u8 }
@@ -1495,6 +1639,17 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
             paint_backdrop(mut buf, wu, hu, g, is_vamp)
             paint_nuke_wave(mut buf, wu, hu, g)
 
+            for i in 0..g.trail.len() {
+                let td = g.trail[i]
+                let (tgl, tt): (u8, u8) = if td.ttl_ms > 280u64 {
+                    (if td.bright { 17u8 } else { 2u8 }, if is_vamp { 4u8 } else { 3u8 })
+                } else if td.ttl_ms > 140u64 {
+                    (2u8, 2u8)
+                } else {
+                    (1u8, 1u8)
+                }
+                gput(mut buf, wu, hu, td.x16 / FX_SCALE, td.y16 / FX_SCALE, tgl, tt)
+            }
             for i in 0..g.portals.len() {
                 paint_portal(mut buf, wu, hu, g.portals[i], g.elapsed_ms)
             }
@@ -1571,12 +1726,11 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
             }
 
             // Bottom in-game controls bar (1 row; clean & zero truncation at both 80x24 and 120x40)
-            if vw >= 106u16 {
+            if vw >= 104u16 {
                 let hints: Vec<tui.kit.KeyHint> = [
-                    tui.kit.KeyHint { key: "A/D←→", label: "turn" },
-                    tui.kit.KeyHint { key: "W/S↑↓", label: "thrust/brake" },
-                    tui.kit.KeyHint { key: "Space", label: "nuke" },
+                    tui.kit.KeyHint { key: "WASD/Arrows", label: "steer" },
                     tui.kit.KeyHint { key: "Auto-fire", label: "ON" },
+                    tui.kit.KeyHint { key: "Space", label: "nuke" },
                     tui.kit.KeyHint { key: "p", label: "play/pause" },
                     tui.kit.KeyHint { key: "t", label: "theme" },
                     tui.kit.KeyHint { key: "r", label: "retry" },
@@ -1585,9 +1739,9 @@ pub fn draw_shard_run(s: State, mut v: tui.View<Msg>) {
                 ]
                 tui.kit.key_hints(mut v, "game_hints", hints)
             } else {
-                v.row_keyed("game_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(1)) { v =>
-                    hint_pair(mut v, th, "A/D", "turn")
-                    hint_pair(mut v, th, "W/S", "push/stop")
+                v.row_keyed("game_hints", width: .Fill, height: .fixed(1u16), gap: 1, background: th.raised, padding: .x(0)) { v =>
+                    hint_pair(mut v, th, "WASD/↑↓←→", "fly")
+                    v.text("Auto-fire", foreground: th.accent.foreground, background: th.raised, bold: true)
                     hint_pair(mut v, th, "Space", "nuke")
                     hint_pair(mut v, th, "p", "play/pause")
                     hint_pair(mut v, th, "t", "theme")

@@ -10,7 +10,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Procedural Effects Lab (lower-right):** Three seeded, coherent animated effects — **Glyph Rain** (falling trails), **Starfield** (radiating parallax stars), and **Embers & Bursts** (rising sparks + periodic radial fireworks) — synced to Play/Pause and Tempo, varied per launch, and stable across redraws. Cycles via `e` at `80×24`, shows 2 simultaneous panes at medium widths, and displays all 3 live panes together on large terminals (`120×40+`).
 - **Keyboard dropdown (`Palette`):** Anchored focus-trapping `v.overlay` dropping below its trigger within the left 38 columns (`↑`/`↓`, `Enter`, `Esc`, hover/click; `d` + `↑` + `Enter` jumps straight to `Blood Red`). Bottom hints show only active menu keys while open.
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, `b`, or click, updating every card and overlay border live.
-- **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with 32-step rotation, thrust/drift/brake, edge wraparound, continuous straight auto-fire along your heading, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
+- **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with absolute-direction WASD/Arrow steering (`W/↑` north, `A/←` west, `S/↓` south, `D/→` east), curved momentum flight with fading engine trails, smooth 32-heading shortest-arc nose rotation, edge wraparound, continuous straight forward auto-fire including through turns, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 
 ### Shard Run Objective, Scoring & Controls
 
-Reach `100%` Arena Clearance (`Reef` in the HUD) while keeping at least one of your 4 shields intact (each hit absorbs one shield and grants a `1.8s` invulnerability shimmer). You start near center in a wraparound 360° arena; your craft continuously auto-fires plasma bolts straight along its current 32-step heading (even while turning). Every asteroid, debris cluster, and alien ship first telegraphs with a pulsing warning portal at its arrival point for ~1s (harmless while warning) before materializing and converging from varied directions.
+Reach `100%` Arena Clearance (`Reef` in the HUD) while keeping at least one of your 4 shields intact (each hit absorbs one shield and grants a `1.8s` invulnerability shimmer). You start near center in a wraparound 360° arena and steer with absolute screen directions (`W`/`↑` north, `A`/`←` west, `S`/`↓` south, `D`/`→` east): tapping or holding a direction accelerates with fluid momentum (preserving lateral velocity around curves for smooth circling arcs like `W → D → S → A` and gentle coasting to rest) while the ship's nose smoothly rotates via the shortest arc across 32 headings and continuously auto-fires fast plasma bolts straight ahead, including through turns. Every asteroid, debris cluster, and alien ship first telegraphs with a pulsing warning portal at its arrival point for ~1s (harmless while warning) before materializing and converging from varied directions.
 
 A visible **Nuke** charge meter starts empty and fills to `NUKE READY` at exactly 10 seconds of active play (freezing on pause, undersize, or end). Pressing `Space` when ready triggers a themed expanding shockwave that destroys all live obstacles (including multi-hit rocks and alien ships), cancels all pending arrival portals, resets the meter to empty, and grants brief breathing room. Pressing `Space` early does nothing.
 
@@ -61,9 +61,7 @@ A visible **Nuke** charge meter starts empty and fills to `NUKE READY` at exactl
 
 | Key | Action |
 |---|---|
-| `A` / `D` or `←` / `→` | Rotate 360° counter-clockwise / clockwise (precise tap, controlled ~2s/rev repeat) |
-| `W` / `↑` | Thrust forward along current heading with gentle space drift |
-| `S` / `↓` | Brake / damp drift velocity |
+| `W` / `↑`, `A` / `←`, `S` / `↓`, `D` / `→` | Fly north / west / south / east with curved momentum & smooth 360° circling (auto-fire always ON) |
 | `Space` | Detonate Space Nuke when `NUKE READY` (clears all threats & pending portals) |
 | `p` | Pause / resume flight |
 | `t` | Cycle through all 8 gallery themes mid-flight |

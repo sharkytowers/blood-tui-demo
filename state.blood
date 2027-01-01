@@ -801,8 +801,10 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             if !(s.mode is .ShardRun) || !(s.game.phase is .Playing) { return .None }
             s.game.paused = !s.game.paused
             s.game.last_ns = now_ns
-            s.game.next_turn_ns = now_ns
-            s.game.next_thrust_ns = now_ns
+            s.game.hold_x_ms = 0u64
+            s.game.hold_y_ms = 0u64
+            s.game.roll_boost_ms = 0u64
+            s.game.roll_sense = 0i64
             .Redraw
         },
         .GameRetry => {
@@ -839,16 +841,16 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
             return if trigger_nuke(mut s.game) { .Redraw } else { .None }
         }
         if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
-            return if thrust_ship(mut s.game, now_ns) { .Redraw } else { .None }
+            return if steer_arena(mut s.game, 0i64, -1i64) { .Redraw } else { .None }
         }
         if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
-            return if brake_ship(mut s.game) { .Redraw } else { .None }
+            return if steer_arena(mut s.game, 0i64, 1i64) { .Redraw } else { .None }
         }
         if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
-            return if rotate_ship(mut s.game, -1i64, now_ns) { .Redraw } else { .None }
+            return if steer_arena(mut s.game, -1i64, 0i64) { .Redraw } else { .None }
         }
         if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
-            return if rotate_ship(mut s.game, 1i64, now_ns) { .Redraw } else { .None }
+            return if steer_arena(mut s.game, 1i64, 0i64) { .Redraw } else { .None }
         }
         return .None
     }
