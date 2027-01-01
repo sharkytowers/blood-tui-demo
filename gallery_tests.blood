@@ -14,6 +14,8 @@ priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
         } else if s.mode is .SystemMonitor {
             s.monitor.last_visible_rows = monitor_visible_rows(v.cols, v.rows)
             clamp_monitor_selection(mut s.monitor)
+        } else if s.mode is .PaintStudio {
+            paint_sync_viewport(mut s.paint, v.cols, v.rows)
         } else {
             s.focus_target = classify_focus(v.focused)
         }
@@ -2352,5 +2354,292 @@ test "live system monitor UI: ribbon click, 24 cores, sorting, scroll, pause, mi
     assert_clean_audit(app)
     let _ = send_key(mut app, mut s, 'm')
     assert s.mode == AppMode.SystemMonitor
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+test "paint engine: interpolation, 2x4 Braille masks, shapes, fill, gesture undo/redo, oversized cap, ASCII export" {
+    let p = PaintState.new()
+    paint_sync_viewport(mut p, 80u16, 24u16)
+    let x0 = p.view_x0.to_u32()
+    let y0 = p.view_y0.to_u32()
+
+    // 1. Freehand mouse drag skipping 10 cells interpolates continuously, release outside commits as ONE gesture
+    assert paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, x0 + 2u32, y0 + 2u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_DRAG, 0u8, x0 + 12u32, y0 + 2u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_RELEASE, 0u8, 1u32, 0u32, 128u8, 128u8) // released outside canvas!
+    assert !p.dragging && p.undo_stack.len() == 1u64
+    for cx in 2u64..=12u64 {
+        assert p.cells[2u64 * p.canvas_w + cx].kind is .Unicode
+    }
+
+    // Whole drag undoes in ONE step, redoes in ONE step, and new edit clears redo branch
+    assert paint_undo(mut p)
+    assert p.undo_stack.len() == 0u64 && p.redo_stack.len() == 1u64
+    for cx in 2u64..=12u64 {
+        assert p.cells[2u64 * p.canvas_w + cx].kind is .Empty
+    }
+    assert paint_redo(mut p)
+    assert p.undo_stack.len() == 1u64 && p.redo_stack.len() == 0u64
+    assert paint_undo(mut p)
+    assert p.redo_stack.len() == 1u64
+    paint_stamp_point(mut p, 0i64, 0i64, false)
+    paint_commit_gesture(mut p)
+    assert p.redo_stack.len() == 0u64 // new edit invalidated redo!
+
+    // 2. Real 2x4 Braille sub-cell dot masks (not a static stamp!) & single-dot erase
+    p.mode = .Braille
+    p.ink = 2u8
+    paint_stamp_point(mut p, 6i64, 8i64, false) // cell (3,2) sub-dot (0,0) -> bit 0x01
+    paint_stamp_point(mut p, 7i64, 11i64, false) // cell (3,2) sub-dot (1,3) -> bit 0x80
+    paint_commit_gesture(mut p)
+    let bc = p.cells[2u64 * p.canvas_w + 3u64]
+    assert (bc.kind is .Braille) && bc.dots == 0x81u8 && bc.color == 2u8
+    paint_stamp_point(mut p, 6i64, 8i64, true) // erase ONLY sub-dot (0,0)
+    paint_commit_gesture(mut p)
+    let bc2 = p.cells[2u64 * p.canvas_w + 3u64]
+    assert (bc2.kind is .Braille) && bc2.dots == 0x80u8
+
+    // 3. Shapes (Line, Rect, Ellipse) preview non-destructively until release, then commit as 1 gesture
+    p.mode = .Unicode
+    p.tool = .Rect
+    p.glyph = 5u8 // '✦' -> '*' in ASCII
+    let u_before = p.undo_stack.len()
+    assert paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, x0 + 20u32, y0 + 4u32, 128u8, 128u8)
+    assert paint_handle_mouse(mut p, terminal.MOUSE_DRAG, 0u8, x0 + 26u32, y0 + 8u32, 128u8, 128u8)
+    assert p.shape_preview
+    assert p.cells[4u64 * p.canvas_w + 20u64].kind is .Empty // preview has NOT mutated canvas yet!
+    assert paint_handle_mouse(mut p, terminal.MOUSE_RELEASE, 0u8, x0 + 26u32, y0 + 8u32, 128u8, 128u8)
+    assert !p.shape_preview && p.undo_stack.len() == u_before + 1u64
+    assert p.cells[4u64 * p.canvas_w + 20u64].kind is .Unicode
+    assert p.cells[8u64 * p.canvas_w + 26u64].kind is .Unicode
+    assert p.cells[6u64 * p.canvas_w + 23u64].kind is .Empty // interior hollow!
+
+    // Flood fill inside the rectangle fills interior without leaking outside
+    p.glyph = 0u8 // '█' -> '#' in ASCII
+    paint_flood_fill(mut p, 23i64, 6i64)
+    assert p.cells[6u64 * p.canvas_w + 23u64].kind is .Unicode
+    assert p.cells[6u64 * p.canvas_w + 23u64].glyph == 0u8
+    assert p.cells[3u64 * p.canvas_w + 23u64].kind is .Empty // outside untouched!
+
+    // Braille Ellipse commits real sub-cell dots across multiple cells
+    p.mode = .Braille
+    p.tool = .Ellipse
+    paint_commit_shape(mut p, 16i64, 24i64, 34i64, 40i64)
+    let ellip_dots: u64 = 0u64
+    for cy in 6u64..=10u64 {
+        for cx in 8u64..=17u64 {
+            let c = p.cells[cy * p.canvas_w + cx]
+            if (c.kind is .Braille) && c.dots != 0u8 { ellip_dots += 1u64 }
+        }
+    }
+    assert ellip_dots >= 10u64
+
+    // 4. Meaningful ASCII export: pure printable ASCII + '\n', zero ANSI escapes, maps both Unicode & Braille
+    let (ascii, lines) = export_paint_ascii_text(p)
+    assert lines >= 9u64
+    let ab = std.bytes.of_str(ascii).view_of()
+    assert ab.len > 0u64 && ab[ab.len - 1u64] == 10u8
+    for i in 0..ab.len {
+        let b = ab[i]
+        assert b == 10u8 || (b >= 32u8 && b <= 126u8)
+    }
+    assert std.text.contains(ascii, "*") && std.text.contains(ascii, "#")
+    assert braille_mask_to_ascii(0x01u8) == "'" && braille_mask_to_ascii(0xFFu8) == "#"
+
+    // 5. Bounded undo memory (`<= PAINT_MAX_UNDO`)
+    p.mode = .Unicode
+    for k in 0..(PAINT_MAX_UNDO + 6u64) {
+        p.glyph = (k % 8u64).to_u8()
+        paint_stamp_point(mut p, 2i64, 2i64, false)
+        paint_commit_gesture(mut p)
+    }
+    assert p.undo_stack.len() == PAINT_MAX_UNDO
+
+    // 6. Oversized viewport (> 263 cols, per D41): safely capped to PAINT_MAX_DIM, far-edge fill & mouse stay in-bounds
+    paint_sync_viewport(mut p, 280u16, 60u16)
+    assert p.canvas_w == PAINT_MAX_DIM && p.view_w == PAINT_MAX_DIM
+    assert !paint_handle_mouse(mut p, terminal.MOUSE_PRESS, 0u8, 275u32, 10u32, 128u8, 128u8) // outside capped drawable region
+    // Fence off bottom-right corner and flood-fill right at the far edge (239, 55) safely
+    p.tool = .Rect
+    paint_commit_shape(mut p, 470i64, 200i64, 478i64, 220i64)
+    paint_flood_fill(mut p, 237i64, 52i64)
+    assert p.cells[52u64 * p.canvas_w + 237u64].kind is .Unicode
+    paint_flood_fill(mut p, 250i64, 52i64) // past edge: safely ignored!
+}
+
+test "paint studio UI: all 5 badges incl Blood Red, mouse+keyboard drawing, persistence, themes, resize, quit" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // All 5 gallery launchers fit cleanly at 80x24 including Blood Red with bat emblem
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert app.contains("a Paint")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("/\\(••)/\\")
+    assert app.contains("▶ g Blood Flight")
+    assert app.contains("◎ f Signal Hunter")
+    assert app.contains("3 3D Lab")
+    assert app.contains("m Monitor")
+    assert app.contains("a Paint")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+    s.palette = Palette.Crimson
+    render_frame(mut app, mut s)
+
+    // 'a' must NOT hijack an open Palette dropdown
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'a')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge enters Paint Studio cleanly
+    let .Some(a_rect) = app.rt.node_rect(id_launch_paint()) else { assert false; return }
+    let .Some(a_ix) = app.click(a_rect.x + 1u16, a_rect.y) else { assert false; return }
+    let .Some(a_msg) = app.rt.msg_at(a_ix) else { assert false; return }
+    let _ = apply_msg(mut s, a_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.PaintStudio
+    assert app.contains("PAINT") && app.contains("BRUSH")
+    assert app.contains("Drag or Space to draw")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Verify 80x24 status texts fit completely without mid-word clipping (entry, shape drag, anchor, pen-down; per D43)
+    let _ = send_key(mut app, mut s, '5') // Ellipse tool
+    let _ = send_key(mut app, mut s, ' ') // set keyboard anchor
+    assert app.contains("Arrows aim, Space commits") && !app.contains("…")
+    let _ = send_key(mut app, mut s, terminal.KEY_BACKSPACE) // cancel anchor
+    let ex0 = s.paint.view_x0.to_u32()
+    let ey0 = s.paint.view_y0.to_u32()
+    assert paint_handle_mouse(mut s.paint, terminal.MOUSE_PRESS, 0u8, ex0 + 4u32, ey0 + 4u32, 128u8, 128u8)
+    render_frame(mut app, mut s)
+    assert app.contains("Release to draw ELLIPSE") && !app.contains("…")
+    assert_clean_audit(app)
+    paint_cancel_drag(mut s.paint)
+    let _ = send_key(mut app, mut s, '1') // back to Brush
+
+    // Keyboard fine drawing: stamp Unicode, switch to Braille ('b'), move 1 sub-dot, stamp, pen-down drag
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.paint.undo_stack.len() == 1u64
+    let _ = send_key(mut app, mut s, 'b')
+    assert s.paint.mode == CanvasMode.Braille
+    assert app.contains("b Braille") && !app.contains("…")
+    assert_clean_audit(app)
+    let px0 = s.paint.cur_px
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.paint.cur_px == px0 + 1i64 // sub-pixel dot step in Braille mode!
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    assert s.paint.key_pen_down && app.contains("PEN") && app.contains("Arrows draw, Enter lifts")
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen up -> 1 gesture!
+    assert !s.paint.key_pen_down && s.paint.undo_stack.len() == 2u64
+
+    // Pen-down -> arrows -> Undo ('u') BEFORE pen-up commits & undoes cleanly, Redo ('y') restores (per D42)
+    let _ = send_key(mut app, mut s, 'b') // Unicode mode for clean cell verification
+    let u_pre_pen = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let pen_cx = (s.paint.cur_px / 2i64).to_u64()
+    let pen_cy = (s.paint.cur_py / 4i64).to_u64()
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.paint.key_pen_down
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Unicode
+    let _ = send_key(mut app, mut s, 'u') // undo BEFORE pen-up!
+    assert !s.paint.key_pen_down && s.paint.undo_stack.len() == u_pre_pen && s.paint.redo_stack.len() == 1u64
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Empty
+    let _ = send_key(mut app, mut s, 'y') // redo restores entire pen-down stroke!
+    assert s.paint.undo_stack.len() == u_pre_pen + 1u64 && s.paint.redo_stack.len() == 0u64
+    assert s.paint.cells[pen_cy * s.paint.canvas_w + pen_cx].kind is .Unicode
+
+    // Pen-down -> arrows -> tool switch ('2') commits pending stroke before switching (per D42)
+    let u_pre_sw = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_ENTER) // pen down
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, '2') // switch to Eraser before pen-up
+    assert !s.paint.key_pen_down && (s.paint.tool is .Eraser) && s.paint.undo_stack.len() == u_pre_sw + 1u64
+    let _ = send_key(mut app, mut s, '1') // back to Brush
+
+    // Export shortcut sets pending flag; apply simulated outcome and verify full filename visible at 80x24
+    let _ = send_key(mut app, mut s, 'x')
+    assert s.paint_export_pending
+    s.paint_export_pending = false
+    paint_apply_export_outcome(mut s.paint, ExportOutcome { ok: true, filename: "blood-paint-001.txt", lines: 12u64 })
+    render_frame(mut app, mut s)
+    assert app.contains("blood-paint-001.txt")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Art persists across Esc to gallery and re-entry via 'a'
+    let saved_undo_n = s.paint.undo_stack.len()
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery && s.frame_style == FrameStyle.Double && s.tempo == Tempo.Fast
+    assert app.contains("Returned from Paint Studio")
+    let _ = send_key(mut app, mut s, 'a')
+    assert s.mode == AppMode.PaintStudio && s.paint.undo_stack.len() == saved_undo_n
+
+    // All 8 themes + Monochrome pass layout audits
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Large 120x40 grows canvas preserving art; art painted at col 85 survives shrink to 80x24 & restore!
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("PAINT STUDIO") && !app.contains("…")
+    assert_clean_audit(app)
+    s.paint.mode = .Unicode
+    paint_stamp_point(mut s.paint, 170i64, 40i64, false) // cell (85, 10)
+    paint_commit_gesture(mut s.paint)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+
+    // Shrink to 80x24 and undersized 36x12, then restore 120x40 -> art at (85, 10) still intact!
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+    assert_clean_audit(app)
+
+    app.resize(79u16, 23u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x24+") && app.contains("artwork preserved")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 80x24+") && app.contains("artwork preserved")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Oversized 280x50 renders cleanly without panic or audit issues (per D41)
+    app.resize(280u16, 50u16)
+    render_frame(mut app, mut s)
+    assert s.paint.canvas_w == PAINT_MAX_DIM && s.paint.view_w == PAINT_MAX_DIM
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
+    assert_clean_audit(app)
+
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert s.paint.cells[10u64 * s.paint.canvas_w + 85u64].kind is .Unicode
     assert send_key(mut app, mut s, 'q') == tui.Action.Quit
 }

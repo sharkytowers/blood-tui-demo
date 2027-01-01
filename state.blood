@@ -500,6 +500,7 @@ pub enum AppMode {
     SignalHunter,
     GraphicsLab,
     SystemMonitor,
+    PaintStudio,
 }
 
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
@@ -531,6 +532,7 @@ pub fn id_launch_game() -> tui.Id { id_root().child("ribbon").child("launch_game
 pub fn id_launch_signal() -> tui.Id { id_root().child("ribbon").child("launch_signal") }
 pub fn id_launch_lab() -> tui.Id { id_root().child("ribbon").child("launch_lab") }
 pub fn id_launch_monitor() -> tui.Id { id_root().child("ribbon").child("launch_monitor") }
+pub fn id_launch_paint() -> tui.Id { id_root().child("ribbon").child("launch_paint") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -575,6 +577,18 @@ pub enum Msg {
     MonitorExit,
     MonitorTogglePause,
     MonitorNextTheme,
+    PaintEnter,
+    PaintExit,
+    PaintToggleMode,
+    PaintSetTool { index: u64 },
+    PaintNextGlyph,
+    PaintToggleSize,
+    PaintSetInk { index: u8 },
+    PaintUndo,
+    PaintRedo,
+    PaintClear,
+    PaintExport,
+    PaintNextTheme,
 }
 
 /// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
@@ -607,6 +621,8 @@ pub struct State {
     pub signal: SignalState = SignalState.new(DEFAULT_FX_SEED),
     pub lab: LabState = LabState.new(DEFAULT_FX_SEED),
     pub monitor: MonitorState = MonitorState.new(),
+    pub paint: PaintState = PaintState.new(),
+    pub paint_export_pending: bool = false,
 }
 
 pub fn State.new(start_ns: u64) -> State {
@@ -935,6 +951,88 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.dropdown_cursor = s.palette.index()
             .Redraw
         },
+        .PaintEnter => {
+            s.dropdown_open = false
+            paint_sync_viewport(mut s.paint, s.last_cols, s.last_rows)
+            s.mode = .PaintStudio
+            .Redraw
+        },
+        .PaintExit => {
+            paint_cancel_drag(mut s.paint)
+            s.paint.key_pen_down = false
+            s.mode = .Gallery
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Paint Studio (art preserved in memory)"
+            s.last_event = "Paint Studio -> art kept"
+            .Redraw
+        },
+        .PaintToggleMode => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint.mode = if s.paint.mode is .Unicode { .Braille } else { .Unicode }
+            s.paint.status_msg = "Mode: ${s.paint.mode.label()}"
+            .Redraw
+        },
+        .PaintSetTool { index } => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint.key_pen_down = false
+            s.paint.tool = match index % 6u64 {
+                0 => .Brush,
+                1 => .Eraser,
+                2 => .Line,
+                3 => .Rect,
+                4 => .Ellipse,
+                _ => .Fill,
+            }
+            s.paint.status_msg = "Tool: ${s.paint.tool.label()}"
+            .Redraw
+        },
+        .PaintNextGlyph => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.glyph = (s.paint.glyph + 1u8) % PAINT_GLYPH_COUNT
+            s.paint.status_msg = "Brush: ${paint_brush_glyph(s.paint.glyph)} ${paint_brush_name(s.paint.glyph)}"
+            .Redraw
+        },
+        .PaintToggleSize => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.brush_size = if s.paint.brush_size >= 2u8 { 1u8 } else { 2u8 }
+            s.paint.status_msg = if s.paint.brush_size >= 2u8 { "Brush size: 2x Broad" } else { "Brush size: 1x Fine" }
+            .Redraw
+        },
+        .PaintSetInk { index } => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.paint.ink = index % PAINT_INK_COUNT
+            s.paint.status_msg = "Ink swatch #${s.paint.ink + 1u8}"
+            .Redraw
+        },
+        .PaintUndo => {
+            if !(s.mode is .PaintStudio) { return .None }
+            let _ = paint_undo(mut s.paint)
+            .Redraw
+        },
+        .PaintRedo => {
+            if !(s.mode is .PaintStudio) { return .None }
+            let _ = paint_redo(mut s.paint)
+            .Redraw
+        },
+        .PaintClear => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_clear_canvas(mut s.paint)
+            .Redraw
+        },
+        .PaintExport => {
+            if !(s.mode is .PaintStudio) { return .None }
+            paint_cancel_drag(mut s.paint)
+            s.paint_export_pending = true
+            .Redraw
+        },
+        .PaintNextTheme => {
+            if !(s.mode is .PaintStudio) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
     }
 }
 
@@ -1075,6 +1173,79 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
         return .None
     }
 
+    if s.mode is .PaintStudio {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .PaintExit, now_ns) }
+        if s.last_cols < MIN_PAINT_COLS || s.last_rows < MIN_PAINT_ROWS { return .None }
+        paint_sync_viewport(mut s.paint, s.last_cols, s.last_rows)
+
+        // Mouse click/drag/release/move/leave directly on the canvas
+        match ev {
+            terminal.Event.Mouse { kind, button, col, row, sub_x, sub_y, .. } => {
+                return if paint_handle_mouse(mut s.paint, kind, button, col, row, sub_x, sub_y) { .Redraw } else { .None }
+            },
+            terminal.Event.Focus { gained: false } => {
+                if s.paint.dragging || s.paint.key_pen_down {
+                    paint_cancel_drag(mut s.paint)
+                    return .Redraw
+                }
+                return .None
+            },
+            _ => (),
+        }
+
+        // Ctrl+Z Undo / Ctrl+Y Redo
+        if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) || is_key(ev, 'u') || is_key(ev, 'U') {
+            return apply_msg(mut s, .PaintUndo, now_ns)
+        }
+        if tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) || is_key(ev, 'y') || is_key(ev, 'Y') {
+            return apply_msg(mut s, .PaintRedo, now_ns)
+        }
+        if is_key(ev, 'b') || is_key(ev, 'B') { return apply_msg(mut s, .PaintToggleMode, now_ns) }
+        if is_key(ev, '1') || is_key(ev, 'd') { return apply_msg(mut s, .PaintSetTool { index: 0u64 }, now_ns) }
+        if is_key(ev, '2') || is_key(ev, 'e') { return apply_msg(mut s, .PaintSetTool { index: 1u64 }, now_ns) }
+        if is_key(ev, '3') || is_key(ev, 'l') { return apply_msg(mut s, .PaintSetTool { index: 2u64 }, now_ns) }
+        if is_key(ev, '4') || is_key(ev, 'r') { return apply_msg(mut s, .PaintSetTool { index: 3u64 }, now_ns) }
+        if is_key(ev, '5') || is_key(ev, 'o') { return apply_msg(mut s, .PaintSetTool { index: 4u64 }, now_ns) }
+        if is_key(ev, '6') || is_key(ev, 'f') { return apply_msg(mut s, .PaintSetTool { index: 5u64 }, now_ns) }
+        if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .PaintNextGlyph, now_ns) }
+        if is_key(ev, '[') || is_key(ev, ']') { return apply_msg(mut s, .PaintToggleSize, now_ns) }
+        if is_key(ev, 'c') { return apply_msg(mut s, .PaintSetInk { index: (s.paint.ink + 1u8) % PAINT_INK_COUNT }, now_ns) }
+        if is_key(ev, 'C') { return apply_msg(mut s, .PaintSetInk { index: (s.paint.ink + PAINT_INK_COUNT - 1u8) % PAINT_INK_COUNT }, now_ns) }
+        if is_key(ev, 'x') || is_key(ev, 'X') { return apply_msg(mut s, .PaintExport, now_ns) }
+        if is_key(ev, 'k') || is_key(ev, 'K') { return apply_msg(mut s, .PaintClear, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .PaintNextTheme, now_ns) }
+        if is_key(ev, terminal.KEY_BACKSPACE) {
+            if s.paint.shape_preview {
+                s.paint.shape_preview = false
+                s.paint.dragging = false
+                s.paint.status_msg = "Cancelled shape preview"
+                return .Redraw
+            }
+            return .None
+        }
+        if is_key(ev, ' ') {
+            paint_keyboard_space(mut s.paint)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_ENTER) {
+            paint_toggle_key_pen(mut s.paint)
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'h') {
+            return if paint_move_cursor(mut s.paint, -1i64, 0i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_RIGHT) {
+            return if paint_move_cursor(mut s.paint, 1i64, 0i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') {
+            return if paint_move_cursor(mut s.paint, 0i64, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') || is_key(ev, 's') {
+            return if paint_move_cursor(mut s.paint, 0i64, 1i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
     if s.dropdown_open {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
             return apply_msg(mut s, .DropdownCancel, now_ns)
@@ -1104,6 +1275,7 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
     if is_key(ev, 'f') || is_key(ev, 'F') { return apply_msg(mut s, .SignalEnter, now_ns) }
     if is_key(ev, '3') { return apply_msg(mut s, .LabEnter, now_ns) }
     if is_key(ev, 'm') || is_key(ev, 'M') { return apply_msg(mut s, .MonitorEnter, now_ns) }
+    if is_key(ev, 'a') || is_key(ev, 'A') { return apply_msg(mut s, .PaintEnter, now_ns) }
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }

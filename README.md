@@ -16,6 +16,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Signal Hunter radio telescope (`f` or ribbon badge):** Purely local, silent full-screen radio observatory console with a live scrolling spectrum waterfall (frequency scale, highlighted passband, drifting interference, vivid beacon carriers), continuous Braille sub-pixel oscilloscope over a faint graticule, aspect-correct circular rotating azimuth radar with fading sweep and pulsing linked returns, gradual message descrambling decoder, timestamped rolling intercept log, and 8 theme-specific observatories & handcrafted fictional transmissions (including Arctic research in `Aurora Ice`, neon city surveillance in `Neon Dusk`, and paranormal signals in `Blood Red`).
 - **3D Graphics Lab (`3` or ribbon badge):** Full-screen interactive 3D showcase built purely in Blood with perspective projection, depth handling, aspect correction, half-block pixel shading, and high-resolution Braille wireframes across 6 scenes: **Mountains** (animated multicolored procedural alpine heightfield with lit/shadowed facets, snowy ridges, glints, and atmospheric horizon), **Cube**, **Sphere**, **Torus**, **Wave Surface**, and **Globe** (spinning Earth with illuminated continents, twilight terminator, and night-side lights). Supports all 8 themes + Monochrome and scales to fill large terminals.
 - **Live System Monitor (`m` or ribbon badge):** Read-only local Linux `/proc` system monitor refreshing ~1s only while active, featuring aggregate & per-core CPU bars/history (with `c` core-page cycling for 24+ cores and simultaneous 24-core view at `120×40+`), `MemAvailable`-based memory & swap meters (including no-swap detection), deduplicated whole-disk read/write and filtered network RX/TX rate sparklines, and a scrollable, sortable live process table (`CPU`, `RAM`, `PID`, `NAME`) using short `comm` names only.
+- **Terminal Paint Studio (`a` or ribbon badge):** Full-screen interactive canvas supporting smooth mouse click/drag freehand drawing (with interpolation across skipped cells and right-click erasing), fine keyboard drawing, both **Unicode cell** (`█ ▓ ▒ ░ ● ✦ ◆ ╬`) and real **2×4 Braille sub-cell** dot modes, 8 theme-aware ink swatches, fine/broad brush sizes, **Line / Rectangle / Ellipse** shapes with live non-destructive drag preview, flood fill, bounded gesture-level **Undo / Redo** (up to 48 gestures; new edits clear redo), persistent artwork across `Esc` and terminal resizing, and collision-safe printable **ASCII export**.
 
 See [ROADMAP.md](ROADMAP.md) for upcoming planned milestones.
 
@@ -54,6 +55,7 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 | `f` | Launch **Signal Hunter** full-screen radio telescope (or click the ribbon badge) |
 | `3` | Launch **3D Graphics Lab** full-screen 3D showcase (or click the ribbon badge) |
 | `m` | Launch **Live System Monitor** full-screen `/proc` monitor (or click the ribbon badge) |
+| `a` | Launch **Terminal Paint Studio** full-screen art canvas (or click the ribbon badge) |
 | `s` | Cycle animation tempo (`0.5x`, `1.0x`, `2.0x`) |
 | `r` | Reset primary progress meter to `0%` |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
@@ -130,6 +132,34 @@ Reads local Linux host telemetry directly via read-only `/proc` files at a ~1s c
 | `p` | Freeze / resume 1s sampling (scrolling, sorting, and theme cycling remain active) |
 | `t` | Cycle through all 8 gallery themes live |
 | `Esc` | Return to gallery (preserving gallery settings) |
+| `q` / `Ctrl+C` | Quit cleanly and restore terminal |
+
+### Terminal Paint Studio Controls, Export & Limitations
+
+Draw with mouse click/drag (left-drag draws with the active tool; right-drag erases) or keyboard cursor controls. Artwork persists in memory across `Esc`/re-entry and terminal resizing (bounded up to `240×240` cells; shrinking never discards off-screen art).
+
+- **Modes (`b`):** **Unicode** paints colored Unicode cell glyphs (`█ ▓ ▒ ░ ● ✦ ◆ ╬`); **Braille** rasterizes real `2×4` sub-cell dot bitmasks (`U+2800..U+28FF`) for smooth high-resolution freehand curves, diagonal lines, rectangles, and ellipses (arrow keys step by individual Braille dots for fine detail).
+- **Undo / Redo (`u`/`Ctrl+Z`, `y`/`Ctrl+Y`):** Applies to one complete gesture (an entire drag stroke, committed shape, fill, or clear), bounded to 48 gestures; any new edit invalidates the redo branch.
+- **ASCII Export (`x` or click Export):** Writes only the artwork as printable ASCII (`0x20–0x7E` + LF newlines, zero ANSI escapes, UI borders, grid dots, or cursor) mapping both Unicode brushes and Braille dot masks meaningfully. Uses atomic exclusive creation (`blood-paint-001.txt` .. `blood-paint-999.txt` in the current working directory) and never overwrites existing files.
+
+| Key | Action |
+|---|---|
+| Left click / drag | Freehand brush/eraser stroke, flood fill, or live shape preview (commit on release) |
+| Right click / drag | Quick freehand eraser |
+| `←` / `→` / `↑` / `↓` | Move cursor (by cell in Unicode mode, by individual `2×4` dot in Braille mode) |
+| `Space` | Stamp point, fill, or set shape anchor / commit shape |
+| `Enter` | Toggle continuous pen-down keyboard drawing (lifts and commits gesture on second press) |
+| `1`–`6` (or `d`/`e`/`l`/`r`/`o`/`f`) | Select tool: `1` Brush, `2` Eraser, `3` Line, `4` Rect, `5` Ellipse, `6` Fill |
+| `b` | Toggle **Unicode** / **Braille 2×4** mode |
+| `c` / `C` | Cycle forward / backward through 8 theme-aware ink swatches (or click swatches) |
+| `g` | Cycle Unicode brush glyph (`█ ▓ ▒ ░ ● ✦ ◆ ╬`) |
+| `[` / `]` | Toggle `1×` Fine / `2×` Broad brush size |
+| `u` / `Ctrl+Z`, `y` / `Ctrl+Y` | Undo / redo whole gesture (bounded 48-step stack) |
+| `x` | Export artwork to collision-safe printable ASCII file (`blood-paint-NNN.txt`) |
+| `k` | Clear canvas (undoable) |
+| `Backspace` | Cancel active keyboard shape preview |
+| `t` | Cycle through all 8 gallery themes live |
+| `Esc` | Return to gallery (preserving artwork & gallery settings) |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
 
 Mouse clicks and hover are supported on buttons, dropdown items, border options, effects header, and ribbon launchers.

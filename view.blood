@@ -106,6 +106,10 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
         draw_system_monitor(s, mut v)
         return
     }
+    if s.mode is .PaintStudio {
+        draw_paint_studio(s, mut v)
+        return
+    }
     let vw = v.width()
     let vh = v.height()
     let th = resolve_theme(s.palette, v.color_depth())
@@ -142,18 +146,20 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                 "${s.palette.short_name()} · ${s.frame_style.name()} · ${s.tempo.label()} · ${run_tag}",
             )
 
-            // Row 1: Decorative stage ribbon with clickable demo launchers (fits Blood Red at 80x24)
-            v.row_keyed("ribbon", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { v =>
-                if vw >= 132u16 {
+            // Row 1: Decorative stage ribbon with all 5 clickable demo launchers (fits Blood Red at 80x24)
+            let rib_gap: u8 = if vw >= 90u16 { 1u8 } else { 0u8 }
+            v.row_keyed("ribbon", width: .Fill, height: .fixed(1), gap: rib_gap, background: th.sunken, padding: .x(1)) { v =>
+                if vw >= 142u16 {
                     v.badge("BLOOD 0.0.28", pen_style(th.accent, th.selected, true))
                 }
-                if vw >= 102u16 {
+                if vw >= 112u16 {
                     let pal_pen = if is_vamp { th.title } else { sec }
-                    let pal_lbl = if vw >= 132u16 { "${motif} ${s.palette.name()}" } else { "${motif} ${s.palette.short_name()}" }
+                    let pal_lbl = if vw >= 142u16 { "${motif} ${s.palette.name()}" } else { "${motif} ${s.palette.short_name()}" }
                     v.badge(pal_lbl, pen_style(pal_pen, th.raised, true))
                 }
                 if is_vamp {
                     draw_bat_emblem(mut v, th, th.sunken)
+                    if vw < 90u16 { v.text(" ", background: th.sunken) }
                 }
                 v.row_keyed("launch_game", height: .fixed(1), background: th.selected) { v =>
                     v.on_click(Msg.GameEnter)
@@ -164,19 +170,26 @@ pub fn draw_gallery(s: State, mut v: tui.View<Msg>) {
                     v.on_click(Msg.SignalEnter)
                     v.badge("◎ f Signal Hunter", pen_style(sec, th.raised, true))
                 }
-                v.row_keyed("launch_lab", height: .fixed(1), background: th.raised) { v =>
+                v.row_keyed("launch_lab", height: .fixed(1), background: th.selected) { v =>
                     v.on_click(Msg.LabEnter)
-                    let lab_lbl = if vw >= 102u16 { "◈ 3 3D Lab" } else { "3 3D Lab" }
-                    v.badge(lab_lbl, pen_style(th.warn, th.raised, true))
+                    let lab_lbl = if vw >= 112u16 { "◈ 3 3D Lab" } else { "3 3D Lab" }
+                    v.badge(lab_lbl, pen_style(th.warn, th.selected, true))
                 }
                 v.row_keyed("launch_monitor", height: .fixed(1), background: th.raised) { v =>
                     v.on_click(Msg.MonitorEnter)
-                    let mon_lbl = if vw >= 102u16 { "▤ m Monitor" } else { "m Monitor" }
+                    let mon_lbl = if vw >= 112u16 { "▤ m Monitor" } else { "m Monitor" }
                     v.badge(mon_lbl, pen_style(th.ok, th.raised, true))
                 }
+                v.row_keyed("launch_paint", height: .fixed(1), background: th.selected) { v =>
+                    v.on_click(Msg.PaintEnter)
+                    let pnt_lbl = if vw >= 112u16 { "✎ a Paint" } else { "a Paint" }
+                    v.badge(pnt_lbl, pen_style(th.title, th.selected, true))
+                }
                 v.spacer(.Fill, .fixed(1))
-                let clk = if vw >= 118u16 { "tick ${pad2(frame % 100u64)}  ${format_clock(vms)}" } else { "${format_clock(vms)}" }
-                v.text(clk, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                if vw >= 90u16 || !is_vamp {
+                    let clk = if vw >= 128u16 { "tick ${pad2(frame % 100u64)}  ${format_clock(vms)}" } else { "${format_clock(vms)}" }
+                    v.text(clk, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                }
             }
 
             // Rows 2..(vh-3): Main two-column stage

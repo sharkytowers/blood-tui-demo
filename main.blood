@@ -35,6 +35,13 @@ pub fn main() -> u8 {
                     s.monitor.last_visible_rows = monitor_visible_rows(v.cols, v.rows)
                     clamp_monitor_selection(mut s.monitor)
                     sample_monitor_if_due(mut s.monitor, v.now(), v.cols, v.rows)
+                } else if s.mode is .PaintStudio {
+                    paint_sync_viewport(mut s.paint, v.cols, v.rows)
+                    if s.paint_export_pending {
+                        s.paint_export_pending = false
+                        let res = export_paint_ascii_file(s.paint, "")
+                        paint_apply_export_outcome(mut s.paint, move res)
+                    }
                 } else {
                     s.focus_target = classify_focus(v.focused)
                 }
