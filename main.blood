@@ -27,6 +27,8 @@ pub fn main() -> u8 {
                 s.last_rows = v.rows
                 if s.mode is .ShardRun {
                     step_game(mut s.game, v.now(), v.cols, v.rows)
+                } else if s.mode is .SignalHunter {
+                    step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
                 } else {
                     s.focus_target = classify_focus(v.focused)
                 }

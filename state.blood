@@ -497,6 +497,7 @@ pub fn EffectKind.label(e: EffectKind, blood_red: bool) -> str {
 pub enum AppMode {
     Gallery,
     ShardRun,
+    SignalHunter,
 }
 
 /// Identifies the currently focused interactive control for focus hints and arrow routing.
@@ -525,6 +526,7 @@ pub fn id_reset_btn() -> tui.Id { id_left().child("motion_card").child("motion_b
 pub fn id_dropdown_menu() -> tui.Id { id_root().child("palette_overlay").child("dd_menu") }
 pub fn id_effects_card() -> tui.Id { id_right().child("effects_card") }
 pub fn id_launch_game() -> tui.Id { id_root().child("ribbon").child("launch_game") }
+pub fn id_launch_signal() -> tui.Id { id_root().child("ribbon").child("launch_signal") }
 
 pub fn classify_focus(focused: tui.Id) -> FocusTarget {
     if focused == id_dropdown_menu() { .DropdownMenu }
@@ -555,6 +557,11 @@ pub enum Msg {
     GameTogglePause,
     GameRetry,
     GameNextTheme,
+    SignalEnter,
+    SignalExit,
+    SignalTogglePause,
+    SignalReset,
+    SignalNextTheme,
 }
 
 /// Default deterministic seed for headless tests; `State.new_seeded` varies launches.
@@ -583,6 +590,8 @@ pub struct State {
     pub last_rows: u16 = 24u16,
     pub game_run_seq: u64 = 0u64,
     pub game: GameState = GameState.new(DEFAULT_FX_SEED),
+    pub signal_run_seq: u64 = 0u64,
+    pub signal: SignalState = SignalState.new(DEFAULT_FX_SEED),
 }
 
 pub fn State.new(start_ns: u64) -> State {
@@ -820,6 +829,39 @@ pub fn apply_msg(mut s: State, msg: Msg, now_ns: u64) -> tui.Action {
             s.dropdown_cursor = s.palette.index()
             .Redraw
         },
+        .SignalEnter => {
+            s.dropdown_open = false
+            s.signal_run_seq += 1u64
+            s.signal = SignalState.start(now_ns, s.fx_seed, s.signal_run_seq)
+            s.mode = .SignalHunter
+            .Redraw
+        },
+        .SignalExit => {
+            s.mode = .Gallery
+            let disc = discovered_count(s.signal)
+            s.toast_kind = .Info
+            s.toast_msg = "Returned from Signal Hunter (${disc}/${SIG_COUNT} signals logged)"
+            s.last_event = "Signal Hunter -> ${disc}/${SIG_COUNT}"
+            .Redraw
+        },
+        .SignalTogglePause => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.signal.paused = !s.signal.paused
+            s.signal.last_ns = now_ns
+            .Redraw
+        },
+        .SignalReset => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.signal_run_seq += 1u64
+            s.signal = SignalState.start(now_ns, s.fx_seed, s.signal_run_seq)
+            .Redraw
+        },
+        .SignalNextTheme => {
+            if !(s.mode is .SignalHunter) { return .None }
+            s.palette = palette_from_index(s.palette.index() + 1u64)
+            s.dropdown_cursor = s.palette.index()
+            .Redraw
+        },
     }
 }
 
@@ -855,6 +897,30 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
         return .None
     }
 
+    if s.mode is .SignalHunter {
+        if is_key(ev, terminal.KEY_ESCAPE) { return apply_msg(mut s, .SignalExit, now_ns) }
+        if s.last_cols < MIN_SIG_COLS || s.last_rows < MIN_SIG_ROWS { return .None }
+        if is_key(ev, 'p') || is_key(ev, 'P') { return apply_msg(mut s, .SignalTogglePause, now_ns) }
+        if is_key(ev, 'r') || is_key(ev, 'R') { return apply_msg(mut s, .SignalReset, now_ns) }
+        if is_key(ev, 't') || is_key(ev, 'T') { return apply_msg(mut s, .SignalNextTheme, now_ns) }
+        if is_key(ev, ' ') {
+            return if seek_next_peak(mut s.signal) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_LEFT) || is_key(ev, 'a') || is_key(ev, 'A') {
+            return if tune_frequency(mut s.signal, -1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_RIGHT) || is_key(ev, 'd') || is_key(ev, 'D') {
+            return if tune_frequency(mut s.signal, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_UP) || is_key(ev, 'w') || is_key(ev, 'W') {
+            return if adjust_bandwidth(mut s.signal, 1i64) { .Redraw } else { .None }
+        }
+        if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 's') || is_key(ev, 'S') {
+            return if adjust_bandwidth(mut s.signal, -1i64) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
     if s.dropdown_open {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, terminal.KEY_BACKSPACE) {
             return apply_msg(mut s, .DropdownCancel, now_ns)
@@ -881,6 +947,7 @@ pub fn handle_event(mut s: State, ev: terminal.Event, focus: FocusTarget, now_ns
     }
 
     if is_key(ev, 'g') || is_key(ev, 'G') { return apply_msg(mut s, .GameEnter, now_ns) }
+    if is_key(ev, 'f') || is_key(ev, 'F') { return apply_msg(mut s, .SignalEnter, now_ns) }
     if is_key(ev, 'd') { return apply_msg(mut s, .DropdownOpen, now_ns) }
     if is_key(ev, 'b') { return apply_msg(mut s, .BorderStep { delta: 1i64 }, now_ns) }
     if is_key(ev, 'p') { return apply_msg(mut s, .TogglePause, now_ns) }

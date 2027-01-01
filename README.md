@@ -11,6 +11,7 @@ A small, interactive terminal widget gallery written in Blood (`0.0.28`) using t
 - **Keyboard dropdown (`Palette`):** Anchored focus-trapping `v.overlay` dropping below its trigger within the left 38 columns (`↑`/`↓`, `Enter`, `Esc`, hover/click; `d` + `↑` + `Enter` jumps straight to `Blood Red`). Bottom hints show only active menu keys while open.
 - **Distinct selector (`Border Frame`):** Horizontal segmented radio selector (`●Round ○Double ○Thick ○Single`) navigated with `←`/`→` (`h`/`l`), `Enter`, `b`, or click, updating every card and overlay border live.
 - **Shard Run mini-game (`g` or ribbon badge):** Original full-screen 360° space arena shooter with absolute-direction WASD/Arrow steering (`W/↑` north, `A/←` west, `S/↓` south, `D/→` east), curved momentum flight with fading engine trails, smooth 32-heading shortest-arc nose rotation, edge wraparound, continuous straight forward auto-fire including through turns, converging asteroids, tumbling debris, and alien ships preceded by ~1s pulsing arrival portals, an exact 10s Space Nuke (`NUKE READY`) shockwave, forgiving 4-shield cooldowns, Blood Flight vampire bat-ship styling, and live mid-flight theme switching across all 8 palettes.
+- **Signal Hunter radio telescope (`f` or ribbon badge):** Purely local, silent full-screen radio observatory console with a live scrolling spectrum waterfall (frequency scale, highlighted passband, drifting interference, vivid beacon carriers), continuous Braille sub-pixel oscilloscope over a faint graticule, aspect-correct circular rotating azimuth radar with fading sweep and pulsing linked returns, gradual message descrambling decoder, timestamped rolling intercept log, and 8 theme-specific observatories & handcrafted fictional transmissions (including Arctic research in `Aurora Ice`, neon city surveillance in `Neon Dusk`, and paranormal signals in `Blood Red`).
 
 ## Requirements
 
@@ -44,6 +45,7 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 | `p` | Play / pause spinners, progress meters, and procedural effects |
 | `e` | Cycle / rotate Effects Lab spotlight |
 | `g` | Launch **Shard Run** full-screen flight (or click the ribbon badge) |
+| `f` | Launch **Signal Hunter** full-screen radio telescope (or click the ribbon badge) |
 | `s` | Cycle animation tempo (`0.5x`, `1.0x`, `2.0x`) |
 | `r` | Reset primary progress meter to `0%` |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
@@ -69,7 +71,22 @@ A visible **Nuke** charge meter starts empty and fills to `NUKE READY` at exactl
 | `Esc` | Return to gallery (preserving gallery settings) |
 | `q` / `Ctrl+C` | Quit cleanly and restore terminal |
 
-Mouse clicks and hover are supported on buttons, dropdown items, border options, and the effects header.
+### Signal Hunter Controls & Reception
+
+Scan `140.00–148.00 MHz` to locate and decode all 5 fictional radio beacons per hunt (purely simulated locally and silent). You start just `0.30 MHz` left of the first beacon so a bright peak is immediately visible on the waterfall and radar. Narrowing bandwidth (`↓`) rejects adjacent static/RFI and sharpens the Braille oscilloscope; holding a clean carrier gradually descrambles the station's themed transmission and logs each lock once.
+
+| Key | Action |
+|---|---|
+| `←` / `→` (or `A` / `D`) | Tune receiver frequency (`±0.10 MHz`) |
+| `↑` / `↓` (or `W` / `S`) | Widen / narrow receiver bandwidth (`±0.20` to `±1.20 MHz`) |
+| `Space` | Seek next undiscovered peak (or cycle logged stations once all 5 found) |
+| `p` | Play / pause waterfall, oscilloscope, radar sweep, and lock progress |
+| `t` | Cycle through all 8 themed observatories & transmissions live |
+| `r` | Start a fresh seeded hunt (`0/5`) |
+| `Esc` | Return to gallery (preserving gallery settings) |
+| `q` / `Ctrl+C` | Quit cleanly and restore terminal |
+
+Mouse clicks and hover are supported on buttons, dropdown items, border options, effects header, and ribbon launchers.
 
 ## Verification
 

@@ -7,6 +7,8 @@ priv fn render_frame(mut app: tui.TestApp<Msg>, mut s: State) {
         s.last_rows = v.rows
         if s.mode is .ShardRun {
             step_game(mut s.game, v.now(), v.cols, v.rows)
+        } else if s.mode is .SignalHunter {
+            step_signal(mut s.signal, s.palette, v.now(), v.cols, v.rows)
         } else {
             s.focus_target = classify_focus(v.focused)
         }
@@ -1408,5 +1410,303 @@ test "shard run shields, hit cooldown, pause, victory, game over, retry, themes,
     assert_clean_audit(app)
 
     // q quits cleanly from Shard Run
+    assert send_key(mut app, mut s, 'q') == tui.Action.Quit
+}
+
+test "signal hunter entry, ribbon click, tuning, bandwidth selectivity, seek, pause, and return" {
+    let s = State.new(0u64)
+    s.frame_style = FrameStyle.Double
+    s.tempo = Tempo.Fast
+    s.effect = EffectKind.Starfield
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+
+    // Both gallery launch badges fit cleanly alongside Blood Red's bat emblem at 80x24
+    assert app.contains("▶ g Shard Run")
+    assert app.contains("◎ f Signal Hunter")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // 'f' must NOT hijack dropdown when open
+    let _ = send_key(mut app, mut s, 'd')
+    assert s.dropdown_open
+    let _ = send_key(mut app, mut s, 'f')
+    assert s.mode == AppMode.Gallery && s.dropdown_open
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert !s.dropdown_open
+
+    // Clickable ribbon badge launches Signal Hunter directly
+    let .Some(f_rect) = app.rt.node_rect(id_launch_signal()) else { assert false; return }
+    let .Some(f_ix) = app.click(f_rect.x + 1u16, f_rect.y) else { assert false; return }
+    let .Some(f_msg) = app.rt.msg_at(f_ix) else { assert false; return }
+    let _ = apply_msg(mut s, f_msg, app.now_ns)
+    render_frame(mut app, mut s)
+    assert s.mode == AppMode.SignalHunter
+    assert app.contains("SIGNAL HUNTER")
+    assert app.contains("WATERFALL")
+    assert app.contains("OSCILLOSCOPE")
+    assert app.contains("AZIMUTH RADAR")
+    assert app.contains("INTERCEPT LOG")
+    assert app.contains("Found 0/5")
+    // Frequency scale labels align with ticks and radar shows single W/E (never WW/EE)
+    assert app.contains("140") && app.contains("142") && app.contains("144") && app.contains("146") && app.contains("148")
+    assert !app.contains("WW") && !app.contains("EE")
+    let sig_footer = app.row(23u64)
+    assert std.text.contains(sig_footer, "←/→ tune")
+    assert std.text.contains(sig_footer, "↑/↓ bw")
+    assert std.text.contains(sig_footer, "Space seek")
+    assert std.text.contains(sig_footer, "p play/pause")
+    assert std.text.contains(sig_footer, "q quit")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Starts tantalizingly close (0.30 MHz left) to Beacon #0; tuning right 3 steps hits dead-center!
+    let b0_freq = s.signal.beacons[0u64].freq
+    assert s.signal.tuner_freq == b0_freq - 30i64
+    let (_, q_before, _, _) = signal_reception(s.signal)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    assert s.signal.tuner_freq == b0_freq
+    let (_, q_center, _, _) = signal_reception(s.signal)
+    assert q_center > q_before && q_center >= 90u64
+    assert app.contains(format_mhz(b0_freq))
+
+    // Bandwidth adjustment visibly affects reception quality on an RFI-adjacent beacon (Beacon #2)
+    s.signal.tuner_freq = s.signal.beacons[2u64].freq
+    s.signal.bw_idx = 4u8 // panoramic wide admits RFI + static floor
+    render_frame(mut app, mut s)
+    let (_, q_wide, _, rfi_wide) = signal_reception(s.signal)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN)
+    let _ = send_key(mut app, mut s, terminal.KEY_DOWN) // narrow to bw_idx = 1 (±0.35 MHz)
+    assert s.signal.bw_idx == 1u8
+    let (_, q_narrow, _, rfi_narrow) = signal_reception(s.signal)
+    assert q_narrow > q_wide
+    assert rfi_narrow < rfi_wide
+    assert app.contains("±0.35")
+
+    // Space seek jumps to next undiscovered peak without flooding log on repeat
+    s.signal.tuner_freq = FREQ_MIN
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq
+    let logs_after_seek = s.signal.logs.len()
+    let _ = send_key(mut app, mut s, ' ') // advances to Beacon #1
+    assert s.signal.tuner_freq == s.signal.beacons[1u64].freq
+    assert s.signal.logs.len() == logs_after_seek + 1u64
+
+    // Pause freezes elapsed_ms, lock progress, and rendered console cleanly across redraws
+    let _ = send_key(mut app, mut s, 'p')
+    assert s.signal.paused
+    assert app.contains("PAUSED")
+    let snap_paused = app.text()
+    let paused_ms = s.signal.elapsed_ms
+    let paused_lock = s.signal.beacons[1u64].lock_ms
+    app.tick(2_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == paused_ms
+    assert s.signal.beacons[1u64].lock_ms == paused_lock
+    assert app.text() == snap_paused
+    let _ = send_key(mut app, mut s, 'p')
+    assert !s.signal.paused
+
+    // Repeat render at identical timestamp must NOT advance Signal Hunter time
+    let t_same = s.signal.elapsed_ms
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == t_same
+
+    // Esc returns cleanly to gallery, preserves gallery settings, and halts Signal Hunter ticks
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.frame_style == FrameStyle.Double
+    assert s.tempo == Tempo.Fast
+    assert s.effect == EffectKind.Starfield
+    assert app.contains("BLOOD WIDGET GALLERY")
+    let frozen_ms = s.signal.elapsed_ms
+    app.tick(1_000_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == frozen_ms
+    assert_clean_audit(app)
+
+    // Keyboard 'f' launches Signal Hunter too
+    let _ = send_key(mut app, mut s, 'f')
+    assert s.mode == AppMode.SignalHunter
+    assert_clean_audit(app)
+}
+
+test "signal hunter gradual descrambling, single lock logging, full completion, revisit, and reset" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'f')
+
+    // Tune straight onto Beacon #0 and advance partially (~500ms) -> partial lock & partial descramble
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq
+    for _ in 0..5 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert !s.signal.beacons[0u64].discovered
+    assert s.signal.beacons[0u64].lock_ms > 0u64 && s.signal.beacons[0u64].lock_ms < SIG_LOCK_MS
+    let raw0 = station_transmission(s.palette, 0u64)
+    let partial0 = descramble_message(raw0, 0u64, 50u64, 1u64)
+    let static0 = descramble_message(raw0, 0u64, 0u64, 1u64)
+    assert partial0 != static0 && partial0 != raw0
+    assert descramble_message(raw0, 0u64, 100u64, 1u64) == raw0
+
+    // Finish locking Beacon #0 -> logs ONCE, displays LOCKED, no duplicate log on continued dwell or revisit
+    for _ in 0..16 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.signal.beacons[0u64].discovered
+    assert discovered_count(s.signal) == 1u64
+    assert app.contains("LOCKED ✦")
+    assert !app.contains("…")
+    let logs_at_lock1 = s.signal.logs.len()
+    for _ in 0..15 {
+        app.tick(100_000_000u64)
+        render_frame(mut app, mut s)
+    }
+    assert s.signal.logs.len() == logs_at_lock1 // zero log flooding while dwelling on locked carrier!
+
+    // Tune away and revisit Beacon #0 -> still discovered, crisp message, zero duplicate lock log
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    let _ = send_key(mut app, mut s, terminal.KEY_LEFT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT)
+    app.tick(100_000_000u64)
+    render_frame(mut app, mut s)
+    assert s.signal.logs.len() == logs_at_lock1
+    assert app.contains("✦ DECODED")
+
+    // Seek & lock the remaining 4 beacons to complete the full 5-signal set
+    for _ in 0..4 {
+        let _ = send_key(mut app, mut s, ' ')
+        for _ in 0..22 {
+            app.tick(100_000_000u64)
+            step_signal(mut s.signal, s.palette, app.now_ns, 80u16, 24u16)
+        }
+    }
+    render_frame(mut app, mut s)
+    assert discovered_count(s.signal) == SIG_COUNT
+    assert s.signal.all_logged
+    assert app.contains("Found 5/5")
+    assert app.contains("ALL 5 CATALOGED!")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Space still cycles discovered beacons to revisit once all 5 are logged
+    let f_done = s.signal.tuner_freq
+    let _ = send_key(mut app, mut s, ' ')
+    assert s.signal.tuner_freq != f_done
+
+    // 'r' starts a fresh hunt: resets discoveries to 0/5 and begins close to new Beacon #0
+    let seq_before = s.signal.hunt_seq
+    let _ = send_key(mut app, mut s, 'r')
+    assert s.signal.hunt_seq == seq_before + 1u64
+    assert discovered_count(s.signal) == 0u64
+    assert !s.signal.all_logged
+    assert s.signal.tuner_freq == s.signal.beacons[0u64].freq - 30i64
+    assert app.contains("Found 0/5")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+}
+
+test "signal hunter themes, mono, 80x24, 120x40, undersized freeze/restore, and clean quit" {
+    let s = State.new(0u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    render_frame(mut app, mut s)
+    let _ = send_key(mut app, mut s, 'f')
+
+    // Cycle all 8 themes live via 't' with zero ellipses and clean audit
+    for _ in 0..PALETTE_COUNT {
+        let _ = send_key(mut app, mut s, 't')
+        assert !app.contains("…")
+        assert_clean_audit(app)
+    }
+
+    // Verify themed observatories & atmospheric transmissions for Aurora Ice, Neon Dusk, and Blood Red
+    let _ = send_key(mut app, mut s, ' ')
+    for _ in 0..22 {
+        app.tick(100_000_000u64)
+        step_signal(mut s.signal, s.palette, app.now_ns, 80u16, 24u16)
+    }
+    s.palette = Palette.AuroraIce
+    render_frame(mut app, mut s)
+    assert app.contains("POLAR ARRAY")
+    assert app.contains("ICE-01")
+    assert app.contains("Ice shelf calving")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.NeonDusk
+    render_frame(mut app, mut s)
+    assert app.contains("NEON INTERCEPT")
+    assert app.contains("KOWLOON-3")
+    assert app.contains("Rain-slick rooftops")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    s.palette = Palette.BloodRed
+    render_frame(mut app, mut s)
+    assert app.contains("GHOST FREQUENCY")
+    assert app.contains("CRYPT-01")
+    assert app.contains("Do not blow out the candle")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Monochrome 80x24 passes all audits
+    let mono = tui.TestApp.new_mono<Msg>(80u16, 24u16)
+    render_frame(mut mono, mut s)
+    assert_clean_audit(mono)
+
+    // Large 120x40 expands waterfall/scope/radar/log + station catalog & telemetry bar cleanly
+    app.resize(120u16, 40u16)
+    render_frame(mut app, mut s)
+    assert app.contains("GHOST FREQUENCY")
+    assert app.contains("MOD ")
+    assert app.contains("UNKNOWN")
+    assert app.contains("tune freq")
+    assert app.contains("140") && app.contains("141") && app.contains("144") && app.contains("147") && app.contains("148")
+    assert !app.contains("WW") && !app.contains("EE")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Undersized 36x12 shows clean centered notice, freezes sim & tuning, preserves tuner_freq, and restores cleanly
+    let saved_freq = s.signal.tuner_freq
+    let saved_ms = s.signal.elapsed_ms
+    app.resize(36u16, 12u16)
+    render_frame(mut app, mut s)
+    assert app.contains("Need 64x20+")
+    assert app.contains("Esc gallery · q quit")
+    assert !app.contains("WATERFALL")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    app.tick(1_000_000_000u64)
+    let _ = send_key(mut app, mut s, terminal.KEY_RIGHT) // tuning ignored while undersized
+    render_frame(mut app, mut s)
+    assert s.signal.elapsed_ms == saved_ms
+    assert s.signal.tuner_freq == saved_freq
+
+    app.resize(80u16, 24u16)
+    render_frame(mut app, mut s)
+    assert s.signal.tuner_freq == saved_freq
+    assert app.contains("GHOST FREQUENCY")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    // Theme switched inside Signal Hunter carries back to gallery cleanly, and 'q' quits cleanly
+    let _ = send_key(mut app, mut s, terminal.KEY_ESCAPE)
+    assert s.mode == AppMode.Gallery
+    assert s.palette == Palette.BloodRed
+    assert app.contains("BLOOD COVEN GALLERY")
+    assert app.contains("◎ f Signal Hunter")
+    assert !app.contains("…")
+    assert_clean_audit(app)
+
+    let _ = send_key(mut app, mut s, 'f')
     assert send_key(mut app, mut s, 'q') == tui.Action.Quit
 }
