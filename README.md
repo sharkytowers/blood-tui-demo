@@ -173,3 +173,5 @@ blood build blood_tui_demo.main -o ./blood-tui-demo
 ```
 
 Headless tests in [gallery_tests.blood](gallery_tests.blood) drive the gallery via `tui.TestApp` at `80×24` (Truecolor & Monochrome), `104×30`, and `120×40`, asserting zero `lint_layout`, `audit_frame`, and `audit_focus` issues across all 8 themes, footer labels, dropdown navigation/cancel/confirm, border selection, spinners/progress, procedural effects (determinism, seeding, pause, motion, cycling, and resize), mouse clicks, and clean quit.
+
+![Written in Blood](written-in-blood.svg)

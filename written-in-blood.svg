@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="156" height="26" viewBox="0 0 156 26" role="img" aria-labelledby="title">
+  <title id="title">Written in Blood</title>
+  <rect width="156" height="26" rx="3" fill="#ad1536"/>
+  <path fill="#2a0e18" d="M3 0H104V26H3Q0 26 0 23V3Q0 0 3 0Z"/>
+  <path fill="#ff4861" d="M11 5H13V9H15V11H17V13H19V19H17V21H7V19H5V13H7V11H9V9H11Z"/>
+  <path fill="#ffb4bf" d="M9 13H11V15H9V17H7V15H9Z"/>
+  <g fill="#fff" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="12" font-weight="bold" text-anchor="middle">
+    <text x="61" y="17">Written in</text>
+    <text x="130" y="17">Blood</text>
+  </g>
+</svg>
